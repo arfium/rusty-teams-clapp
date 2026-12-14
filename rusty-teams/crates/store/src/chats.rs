@@ -1,0 +1,281 @@
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use rusqlite::{Row, params};
+
+use crate::error::Result;
+use crate::models::{ChatPreview, ChatRecord, MemberRecord};
+use crate::store::{Store, json_ids};
+use crate::time::{optional_from_millis, optional_to_millis, to_millis};
+
+const CHAT_COLUMNS: &str = "id, kind, title, member_summary, last_message_at, last_read_at, unread, \
+     last_message_preview, last_message_sender_id, last_message_sender_name, last_message_deleted, muted, preview_at, picture_url";
+
+impl Store {
+    pub fn upsert_chats(&self, chats: &[ChatRecord]) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        {
+            let mut upsert = transaction.prepare_cached(
+                "INSERT INTO chats (id, kind, title, member_summary, last_message_at, last_read_at, unread,
+                    last_message_preview, last_message_sender_id, last_message_sender_name, last_message_deleted, preview_at, picture_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?14, ?16)
+                 ON CONFLICT (id) DO UPDATE SET
+                    kind = excluded.kind,
+                    title = CASE WHEN excluded.title IN ('(only you)', 'Unknown User') AND chats.title NOT IN ('', '?', '(only you)', 'Unknown User')
+                        THEN chats.title ELSE excluded.title END,
+                    member_summary = excluded.member_summary,
+                    last_message_at = CASE WHEN ?15 THEN COALESCE((
+                        SELECT MAX(created_at) FROM messages
+                        WHERE conversation_id = excluded.id
+                          AND (call_event_json IS NULL OR NOT json_valid(call_event_json)
+                               OR COALESCE(json_extract(call_event_json, '$.roster.change'), 'Added') = 'Added')
+                    ), excluded.last_message_at)
+                        WHEN excluded.preview_at < chats.preview_at
+                            THEN MAX(COALESCE(excluded.last_message_at, chats.last_message_at), COALESCE(chats.last_message_at, excluded.last_message_at))
+                        ELSE excluded.last_message_at END,
+                    last_read_at = COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at),
+                    unread = CASE WHEN ?12 THEN chats.unread
+                        WHEN excluded.preview_at < chats.preview_at THEN chats.unread AND (
+                            chats.last_message_at IS NULL
+                            OR COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at) IS NULL
+                            OR chats.last_message_at > COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at)
+                        )
+                        ELSE excluded.unread AND (
+                        excluded.last_message_at IS NULL
+                        OR COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at) IS NULL
+                        OR excluded.last_message_at > COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at)
+                    ) END,
+                    last_message_preview = CASE WHEN ?13 OR excluded.preview_at < chats.preview_at THEN chats.last_message_preview ELSE excluded.last_message_preview END,
+                    last_message_sender_id = CASE WHEN ?13 OR excluded.preview_at < chats.preview_at THEN chats.last_message_sender_id ELSE excluded.last_message_sender_id END,
+                    last_message_sender_name = CASE WHEN ?13 OR excluded.preview_at < chats.preview_at THEN chats.last_message_sender_name ELSE excluded.last_message_sender_name END,
+                    last_message_deleted = CASE WHEN ?13 OR excluded.preview_at < chats.preview_at THEN chats.last_message_deleted ELSE excluded.last_message_deleted END,
+                    preview_at = CASE WHEN ?13 OR excluded.preview_at < chats.preview_at THEN chats.preview_at ELSE excluded.preview_at END,
+                    picture_url = CASE WHEN ?17 THEN excluded.picture_url ELSE chats.picture_url END",
+            )?;
+            let mut clear_members =
+                transaction.prepare_cached("DELETE FROM chat_members WHERE chat_id = ?1")?;
+            let mut insert_member = transaction.prepare_cached(
+                "INSERT INTO chat_members (chat_id, position, user_id, display_name) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for chat in chats {
+                upsert.execute(params![
+                    chat.id,
+                    chat.kind,
+                    chat.title,
+                    chat.member_summary,
+                    optional_to_millis(chat.last_message_at),
+                    optional_to_millis(chat.last_read_at),
+                    chat.unread,
+                    chat.last_message_preview,
+                    chat.last_message_sender_id,
+                    chat.last_message_sender_name,
+                    chat.last_message_deleted,
+                    chat.last_event_system,
+                    chat.keeps_stored_preview,
+                    optional_to_millis(chat.preview_at),
+                    chat.without_last_message,
+                    chat.picture_url,
+                    chat.picture_known,
+                ])?;
+                clear_members.execute([&chat.id])?;
+                for (position, member) in chat.members.iter().enumerate() {
+                    insert_member.execute(params![
+                        chat.id,
+                        position as i64,
+                        member.user_id,
+                        member.display_name
+                    ])?;
+                }
+            }
+        }
+        Ok(transaction.commit()?)
+    }
+
+    pub fn chat_last_message_times(
+        &self,
+        chat_ids: &[String],
+    ) -> Result<HashMap<String, Option<DateTime<Utc>>>> {
+        let connection = self.read()?;
+        let mut statement = connection.prepare_cached(
+            "SELECT id, last_message_at FROM chats WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = statement.query_map([json_ids(chat_ids)], |row| {
+            Ok((row.get::<_, String>(0)?, optional_from_millis(row.get(1)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn chat_count(&self) -> Result<usize> {
+        let connection = self.read()?;
+        let count: i64 =
+            connection.query_row("SELECT COUNT(*) FROM chats", [], |row| row.get(0))?;
+        Ok(count as usize)
+    }
+
+    pub fn remove_chats(&self, chat_ids: &[String]) -> Result<usize> {
+        let connection = self.lock()?;
+        Ok(connection.execute(
+            "DELETE FROM chats WHERE id IN (SELECT value FROM json_each(?1))",
+            [json_ids(chat_ids)],
+        )?)
+    }
+
+    pub fn remove_chats_except(&self, kept_chat_ids: &[String]) -> Result<usize> {
+        let connection = self.lock()?;
+        Ok(connection.execute(
+            "DELETE FROM chats WHERE id NOT IN (SELECT value FROM json_each(?1))",
+            [json_ids(kept_chat_ids)],
+        )?)
+    }
+
+    pub fn mark_chat_read(&self, chat_id: &str, read_at: DateTime<Utc>) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE chats SET unread = 0, last_read_at = ?2 WHERE id = ?1",
+            params![chat_id, to_millis(read_at)],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_chat_unread(&self, chat_id: &str, last_read_at: DateTime<Utc>) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE chats SET unread = 1, last_read_at = ?2 WHERE id = ?1",
+            params![chat_id, to_millis(last_read_at)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_muted(&self, chat_id: &str, muted: bool) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE chats SET muted = ?2 WHERE id = ?1",
+            params![chat_id, muted],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_muted_states(&self, states: &[(String, bool)]) -> Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        {
+            let mut update =
+                transaction.prepare_cached("UPDATE chats SET muted = ?2 WHERE id = ?1")?;
+            for (chat_id, muted) in states {
+                update.execute(params![chat_id, muted])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Applies the preview when the message is at least as new as the line (a newer call keeps the
+    /// line) or, without a line time, as the chat's last message. With `fill_unknown` it also fills a
+    /// line never known (no line, no line time, not deleted) from an older message; only paths that
+    /// read the newest messages pass it, so an older page never sets it. Moves the chat time only
+    /// forward. Returns whether the row changed.
+    pub fn update_chat_preview(
+        &self,
+        chat_id: &str,
+        message_at: DateTime<Utc>,
+        preview: &ChatPreview<'_>,
+        fill_unknown: bool,
+    ) -> Result<bool> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE chats SET last_message_at = MAX(COALESCE(last_message_at, ?2), ?2), preview_at = ?2, last_message_preview = ?3,
+                last_message_sender_id = ?4, last_message_sender_name = ?5, last_message_deleted = ?6
+             WHERE id = ?1
+               AND (preview_at <= ?2
+                    OR (preview_at IS NULL AND (last_message_at IS NULL OR last_message_at <= ?2))
+                    OR (?7 AND preview_at IS NULL AND last_message_preview IS NULL AND NOT last_message_deleted))
+               AND (last_message_at IS NULL OR last_message_at < ?2 OR preview_at IS NOT ?2 OR last_message_preview IS NOT ?3
+                    OR last_message_sender_id IS NOT ?4 OR last_message_sender_name IS NOT ?5 OR last_message_deleted IS NOT ?6)",
+            params![
+                chat_id,
+                to_millis(message_at),
+                preview.text,
+                preview.sender_id,
+                preview.sender_name,
+                preview.deleted,
+                fill_unknown
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn touch_chat_time(&self, chat_id: &str, at: DateTime<Utc>) -> Result<bool> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE chats SET last_message_at = ?2
+             WHERE id = ?1 AND (last_message_at IS NULL OR last_message_at < ?2)",
+            params![chat_id, to_millis(at)],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn recent_chats(&self, limit: usize) -> Result<Vec<ChatRecord>> {
+        let connection = self.read()?;
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT {CHAT_COLUMNS} FROM chats ORDER BY last_message_at IS NULL, last_message_at DESC, id LIMIT ?1"
+        ))?;
+        let mut chats = statement
+            .query_map([limit as i64], chat_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        load_members(&connection, &mut chats)?;
+        Ok(chats)
+    }
+
+    pub fn chat(&self, chat_id: &str) -> Result<Option<ChatRecord>> {
+        let connection = self.read()?;
+        let mut statement = connection
+            .prepare_cached(&format!("SELECT {CHAT_COLUMNS} FROM chats WHERE id = ?1"))?;
+        let mut chats = statement
+            .query_map([chat_id], chat_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        load_members(&connection, &mut chats)?;
+        Ok(chats.pop())
+    }
+}
+
+fn chat_from_row(row: &Row<'_>) -> rusqlite::Result<ChatRecord> {
+    Ok(ChatRecord {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        title: row.get(2)?,
+        member_summary: row.get(3)?,
+        last_message_at: optional_from_millis(row.get(4)?),
+        last_read_at: optional_from_millis(row.get(5)?),
+        unread: row.get(6)?,
+        members: Vec::new(),
+        last_message_preview: row.get(7)?,
+        last_message_sender_id: row.get(8)?,
+        last_message_sender_name: row.get(9)?,
+        last_message_deleted: row.get(10)?,
+        muted: row.get(11)?,
+        preview_at: optional_from_millis(row.get(12)?),
+        picture_url: row.get(13)?,
+        picture_known: false,
+        last_event_system: false,
+        keeps_stored_preview: false,
+        without_last_message: false,
+    })
+}
+
+fn load_members(connection: &rusqlite::Connection, chats: &mut [ChatRecord]) -> Result<()> {
+    let mut statement = connection.prepare_cached(
+        "SELECT user_id, display_name FROM chat_members WHERE chat_id = ?1 ORDER BY position",
+    )?;
+    for chat in chats {
+        chat.members = statement
+            .query_map([&chat.id], |row| {
+                Ok(MemberRecord {
+                    user_id: row.get(0)?,
+                    display_name: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    }
+    Ok(())
+}

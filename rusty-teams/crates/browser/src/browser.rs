@@ -1,0 +1,1347 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::bidi::Bidi;
+use crate::config::{Config, Engine};
+use crate::error::BrowserError;
+use crate::http;
+use crate::launch::{LaunchRequest, Launcher, Owner, SystemLauncher};
+use crate::targets::{self, APPS, App, LoginState, Mode, PERSONAL_APPS, Tab, VersionInfo};
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const OPEN_TAB_TIMEOUT: Duration = Duration::from_secs(10);
+const CDP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a fresh browser may take to show its first tab.
+const START_TAB_WAIT: Duration = Duration::from_secs(3);
+/// How long Firefox gets to answer `browser.close`.
+const QUIT_ANSWER: Duration = Duration::from_secs(2);
+/// How long Firefox gets to quit by itself after `browser.close` before SIGTERM. Firefox 162 on
+/// Linux quit in about 2 s and had written its cookies after 5 s.
+const QUIT_GRACE: Duration = Duration::from_secs(5);
+/// Personal ready check (ADR 0031): a still-valid auth.fl.teams access token in the page
+/// MSAL cache (needed for consumer authz → SkypeToken). Cookie-only probes against /me
+/// return 401 even when the SPA shell is painted.
+const PERSONAL_READY_EXPRESSION: &str = "(async () => { const now = Date.now(); for (let i = 0; i < localStorage.length; i++) { const key = localStorage.key(i); let entry; try { entry = JSON.parse(localStorage.getItem(key)); } catch (error) { continue; } if (!entry || entry.credentialType !== 'AccessToken' || (entry.tokenType && entry.tokenType !== 'Bearer') || typeof entry.secret !== 'string' || !entry.secret || Number(entry.expiresOn) * 1000 <= now) continue; if (/auth\\.fl\\.teams\\.microsoft\\.com/i.test(entry.target || '')) return true; } return false; })()";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Status {
+    pub running: bool,
+    pub mode: Mode,
+    pub tabs: Vec<Tab>,
+    pub login_state: LoginState,
+    /// The host of the page a pending sign-in shows.
+    pub sign_in_host: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RendererState {
+    Ok,
+    Hung,
+    NoTab,
+}
+
+impl RendererState {
+    pub fn label(self) -> &'static str {
+        match self {
+            RendererState::Ok => "ok",
+            RendererState::Hung => "hung",
+            RendererState::NoTab => "no tab",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Timeouts {
+    pub start: Duration,
+    pub stop: Duration,
+    pub probe: Duration,
+    pub poll: Duration,
+    pub profile_release: Duration,
+    pub msal_key: Duration,
+    pub jitter_min: Duration,
+    pub jitter_max: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Timeouts {
+            start: Duration::from_secs(20),
+            stop: Duration::from_secs(15),
+            probe: Duration::from_secs(5),
+            poll: Duration::from_millis(250),
+            msal_key: Duration::from_millis(500),
+            profile_release: Duration::from_secs(2),
+            jitter_min: Duration::ZERO,
+            jitter_max: Duration::ZERO,
+        }
+    }
+}
+
+struct Inner {
+    config: Config,
+    launcher: Arc<dyn Launcher>,
+    timeouts: Timeouts,
+    operation: Mutex<()>,
+    wanted: AtomicBool,
+    /// Teams of this profile runs behind the MCAS proxy, loaded from the marker next to the
+    /// mode file.
+    mcas: AtomicBool,
+    /// Set for a Firefox browser, which speaks WebDriver BiDi instead of CDP.
+    bidi: Option<Bidi>,
+    /// How long the Teams page has fresh tokens but none for IC3, for the sign-in fallback.
+    other_wait: std::sync::Mutex<Option<crate::sign_in_ready::OtherWait>>,
+    /// The port's owner, kept while the port answers; this profile's browser only while its
+    /// process runs, so a listener that replaced it is checked again.
+    owner: std::sync::Mutex<Option<Owner>>,
+    /// Counts the app's launches of the browser, so watchers reconnect at once.
+    launches: tokio::sync::watch::Sender<u64>,
+    /// The user name of the account the app is signed in as, once it knows it.
+    login_hint: std::sync::OnceLock<Box<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// Work or personal surface(s) this browser session opens and parks.
+    apps: &'static [App],
+}
+
+#[derive(Clone)]
+pub struct Browser {
+    inner: Arc<Inner>,
+}
+
+/// Marker that Teams runs behind the MCAS proxy, next to the mode file
+/// (`rusty-teams-chrome.mode` gives `rusty-teams-chrome.mcas`).
+fn mcas_marker(config: &Config) -> std::path::PathBuf {
+    config.mode_file.with_extension("mcas")
+}
+
+fn write_mcas_marker(marker: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(marker, "mcas")
+}
+
+/// A marker that is gone already is fine.
+fn remove_mcas_marker(marker: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(marker) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// The Teams start URLs among `urls` with `login_hint` added; the others unchanged.
+fn with_login_hint(urls: Vec<String>, hint: Option<&str>) -> Vec<String> {
+    let Some(hint) = hint.map(str::trim).filter(|hint| hint.contains('@')) else {
+        return urls;
+    };
+    let teams = [
+        App::Teams.start_url(false),
+        App::Teams.start_url(true),
+        App::Personal.start_url(false),
+        App::Personal.start_url(true),
+    ];
+    urls.into_iter()
+        .map(|start| {
+            let is_teams = teams.iter().any(|teams| start.starts_with(teams));
+            match url::Url::parse(&start) {
+                Ok(mut url) if is_teams => {
+                    url.query_pairs_mut().append_pair("login_hint", hint);
+                    url.into()
+                }
+                _ => start,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn start_urls(apps: &[App], mcas: bool) -> Vec<String> {
+    apps.iter()
+        .map(|app| app.start_url(mcas).to_owned())
+        .collect()
+}
+
+/// Teams opened in a guest tenant, as its deep links do; that tenant's sign-in (e.g. MFA) shows there.
+/// `None` for anything that is not a tenant id.
+pub fn tenant_start_url(tenant_id: &str) -> Option<String> {
+    tenant_url(tenant_id, false)
+}
+
+fn tenant_url(tenant_id: &str, mcas: bool) -> Option<String> {
+    let is_tenant_id = !tenant_id.is_empty()
+        && tenant_id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-');
+    is_tenant_id.then(|| format!("{}?tenantId={tenant_id}", App::Teams.start_url(mcas)))
+}
+
+/// The normal start URLs, with Teams pointed at `tenant_id` so a later load stays in that org.
+pub(crate) fn start_urls_for_tenant(mcas: bool, tenant_id: &str) -> Vec<String> {
+    let mut urls = start_urls(&APPS, mcas);
+    if let Some(teams) = tenant_url(tenant_id, mcas) {
+        for url in &mut urls {
+            if url.starts_with(App::Teams.start_url(mcas)) {
+                *url = teams;
+                break;
+            }
+        }
+    }
+    urls
+}
+
+pub(crate) fn jitter_between(min: Duration, max: Duration, random: u64) -> Duration {
+    let span = max.saturating_sub(min).as_millis() as u64;
+    if span == 0 {
+        min
+    } else {
+        min + Duration::from_millis(random % (span + 1))
+    }
+}
+
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    RandomState::new().build_hasher().finish()
+}
+
+impl Browser {
+    pub fn detect() -> Result<Browser, BrowserError> {
+        Ok(Browser::new(Config::detect()?))
+    }
+
+    pub fn detect_with_profile_names(
+        chrome_profile: &str,
+        firefox_profile: &str,
+    ) -> Result<Browser, BrowserError> {
+        Ok(Browser::new(Config::detect_with_profile_names(
+            chrome_profile,
+            firefox_profile,
+        )?))
+    }
+
+    /// Like [`detect_with_profile_names`], launching `teams.live.com` for personal context.
+    pub fn detect_personal(
+        chrome_profile: &str,
+        firefox_profile: &str,
+    ) -> Result<Browser, BrowserError> {
+        Ok(Browser::with_apps(
+            Config::detect_with_profile_names(chrome_profile, firefox_profile)?,
+            &PERSONAL_APPS,
+        ))
+    }
+
+    pub fn new(config: Config) -> Browser {
+        Browser::with_apps(config, &APPS)
+    }
+
+    pub fn with_apps(config: Config, apps: &'static [App]) -> Browser {
+        let launcher = Arc::new(SystemLauncher::new(config.clone()));
+        Browser::with_launcher_apps(config, launcher, Timeouts::default(), apps)
+    }
+
+    pub fn with_launcher(
+        config: Config,
+        launcher: Arc<dyn Launcher>,
+        timeouts: Timeouts,
+    ) -> Browser {
+        Browser::with_launcher_apps(config, launcher, timeouts, &APPS)
+    }
+
+    pub fn with_launcher_apps(
+        config: Config,
+        launcher: Arc<dyn Launcher>,
+        timeouts: Timeouts,
+        apps: &'static [App],
+    ) -> Browser {
+        let bidi = (config.engine == Engine::Firefox).then(|| Bidi::new(config.port));
+        let mcas = AtomicBool::new(mcas_marker(&config).exists());
+        Browser {
+            inner: Arc::new(Inner {
+                bidi,
+                config,
+                launcher,
+                timeouts,
+                operation: Mutex::new(()),
+                wanted: AtomicBool::new(false),
+                mcas,
+                other_wait: std::sync::Mutex::new(None),
+                owner: std::sync::Mutex::new(None),
+                launches: tokio::sync::watch::Sender::new(0),
+                login_hint: std::sync::OnceLock::new(),
+                apps,
+            }),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    /// Where to read the user name of the account the app is signed in as. Teams passes a
+    /// `login_hint` of its start URL on to its sign-in, so a sign-in in a fresh profile already
+    /// names the account. Set once; later calls are ignored.
+    pub fn set_login_hint(&self, hint: impl Fn() -> Option<String> + Send + Sync + 'static) {
+        let _ = self.inner.login_hint.set(Box::new(hint));
+    }
+
+    /// The app this profile is managing: `Personal` for a `detect_personal` browser, `Teams`
+    /// otherwise. `probe_renderer`/`teams_sign_in_ready` use this instead of hardcoding Teams,
+    /// so one browser can serve either surface (ADR 0031).
+    fn primary_app(&self) -> App {
+        self.inner.apps.first().copied().unwrap_or(App::Teams)
+    }
+
+    /// The shared BiDi session of a Firefox browser; `None` for Chromium.
+    pub fn bidi(&self) -> Option<&Bidi> {
+        self.inner.bidi.as_ref()
+    }
+
+    pub async fn status(&self) -> Result<Status, BrowserError> {
+        if !self.is_running().await {
+            return Ok(Status {
+                running: false,
+                mode: Mode::Visible,
+                tabs: Vec::new(),
+                login_state: LoginState::Unknown,
+                sign_in_host: None,
+            });
+        }
+        let tabs = self.tabs().await?;
+        let from_teams = self.from_teams(&tabs).await;
+        Ok(Status {
+            running: true,
+            mode: self.mode(),
+            login_state: targets::login_state(&tabs, self.inner.apps, &from_teams),
+            sign_in_host: targets::sign_in_page(&tabs, self.inner.apps, &from_teams)
+                .and_then(|tab| tab.host.clone()),
+            tabs,
+        })
+    }
+
+    /// The [`targets::provider_candidates`] whose tab started on Teams: Chromium answers from the
+    /// tab's history, Firefox from the first page its session saw in the tab.
+    async fn from_teams(&self, tabs: &[Tab]) -> HashSet<String> {
+        let candidates = targets::provider_candidates(tabs, self.inner.apps);
+        if let Some(bidi) = &self.inner.bidi {
+            return bidi.started_on_teams(candidates.iter().map(|tab| tab.id.as_str()));
+        }
+        let port = self.inner.config.port;
+        let answers =
+            futures_util::future::join_all(candidates.into_iter().map(|tab| async move {
+                let url = format!("ws://127.0.0.1:{port}/devtools/page/{}", tab.id);
+                let history =
+                    cdp_call(&url, "Page.getNavigationHistory", json!({}), CDP_TIMEOUT).await;
+                history
+                    .is_ok_and(|history| targets::started_on_teams(&history))
+                    .then(|| tab.id.clone())
+            }))
+            .await;
+        answers.into_iter().flatten().collect()
+    }
+
+    pub async fn is_running(&self) -> bool {
+        let running = if self.inner.bidi.is_none() {
+            self.version().await.is_some()
+        } else {
+            http::request(self.inner.config.port, "GET", "/", Duration::from_secs(2))
+                .await
+                .is_ok_and(|response| response.status == 200)
+        };
+        if !running {
+            self.forget_owner();
+        }
+        running
+    }
+
+    pub async fn probe_renderer(&self) -> RendererState {
+        let Ok(tabs) = self.tabs().await else {
+            return RendererState::NoTab;
+        };
+        let Some(tab) = targets::app_tab(&tabs, self.primary_app()) else {
+            return RendererState::NoTab;
+        };
+        if let Some(bidi) = &self.inner.bidi {
+            let probe =
+                tokio::time::timeout(self.inner.timeouts.probe, bidi.evaluate(&tab.id, "1+1"));
+            return match probe.await {
+                Ok(Ok(_)) => RendererState::Ok,
+                _ => RendererState::Hung,
+            };
+        }
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/page/{}",
+            self.inner.config.port, tab.id
+        );
+        let params = json!({ "expression": "1+1" });
+        match cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe).await {
+            Ok(_) => RendererState::Ok,
+            Err(_) => RendererState::Hung,
+        }
+    }
+
+    pub(crate) async fn restart_hung(&self) -> Result<(), BrowserError> {
+        let _guard = self.inner.operation.lock().await;
+        let headless = self.mode() == Mode::Headless;
+        self.stop_locked(true).await?;
+        self.launch_locked(headless).await
+    }
+
+    pub async fn tabs(&self) -> Result<Vec<Tab>, BrowserError> {
+        if self.port_taken().await {
+            return Err(BrowserError::PortTaken(self.inner.config.port));
+        }
+        let tabs = if let Some(bidi) = &self.inner.bidi {
+            bidi.tabs().await?
+        } else {
+            let response =
+                http::request(self.inner.config.port, "GET", "/json/list", HTTP_TIMEOUT).await?;
+            targets::parse_tabs(&response.body)?
+        };
+        self.note_mcas(&tabs);
+        Ok(tabs)
+    }
+
+    /// Once Teams shows up behind the MCAS proxy, later launches and parking go there too.
+    /// The marker next to the mode file keeps that across app restarts.
+    fn note_mcas(&self, tabs: &[Tab]) {
+        if self.behind_mcas() || !targets::has_mcas_app_tab(tabs) {
+            return;
+        }
+        log::info!("Teams runs behind the Defender for Cloud Apps proxy: using the proxied origin");
+        self.inner.mcas.store(true, Ordering::SeqCst);
+        let marker = mcas_marker(&self.inner.config);
+        if let Err(error) = write_mcas_marker(&marker) {
+            log::warn!(
+                "could not remember the MCAS proxy in {}: {error}",
+                marker.display()
+            );
+        }
+    }
+
+    /// True when this profile's Teams runs behind the MCAS proxy: start and park go there.
+    pub fn behind_mcas(&self) -> bool {
+        self.inner.mcas.load(Ordering::SeqCst)
+    }
+
+    /// Teams signed in on its own host, so the MCAS proxy is not needed (anymore).
+    fn forget_mcas(&self) {
+        if !self.behind_mcas() {
+            return;
+        }
+        log::info!(
+            "Teams signed in without the Defender for Cloud Apps proxy: using the plain origin"
+        );
+        self.inner.mcas.store(false, Ordering::SeqCst);
+        let marker = mcas_marker(&self.inner.config);
+        if let Err(error) = remove_mcas_marker(&marker) {
+            log::warn!("could not remove {}: {error}", marker.display());
+        }
+    }
+
+    pub async fn ensure_running(&self) -> Result<(), BrowserError> {
+        let _guard = self.inner.operation.lock().await;
+        self.inner.wanted.store(true, Ordering::SeqCst);
+        if self.is_running().await {
+            if self.port_taken().await {
+                return Err(BrowserError::PortTaken(self.inner.config.port));
+            }
+            self.adopt_session_locked().await?;
+            return self.ensure_tabs_locked().await;
+        }
+        match self.launch_locked(true).await {
+            Ok(()) => {}
+            Err(BrowserError::PortBusy(_)) => self.ensure_tabs_locked().await?,
+            Err(error) => return Err(error),
+        }
+        self.dedupe_app_tabs_locked().await;
+        Ok(())
+    }
+
+    pub async fn wake(&self, app: App) -> Result<(), BrowserError> {
+        let _guard = self.inner.operation.lock().await;
+        let tabs = self.tabs().await?;
+        let candidates = tabs.iter().filter(|tab| tab.app == Some(app));
+        let Some(tab) = candidates
+            .clone()
+            .find(|tab| tab.parked)
+            .or_else(|| candidates.clone().next())
+        else {
+            return self.open_tab(app).await;
+        };
+        if let Some(bidi) = &self.inner.bidi {
+            let navigate = bidi.navigate(&tab.id, app.start_url(self.behind_mcas()));
+            return tokio::time::timeout(CDP_TIMEOUT, navigate)
+                .await
+                .map_err(|_| BrowserError::Cdp("browsingContext.navigate timed out".into()))?;
+        }
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/page/{}",
+            self.inner.config.port, tab.id
+        );
+        cdp_call(
+            &url,
+            "Page.navigate",
+            json!({ "url": app.start_url(self.behind_mcas()) }),
+            CDP_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn ensure_tabs(&self) -> Result<(), BrowserError> {
+        let _guard = self.inner.operation.lock().await;
+        self.ensure_tabs_locked().await
+    }
+
+    pub fn is_visible_managed(&self) -> bool {
+        self.inner.config.mode_file.exists() && self.mode() == Mode::Visible
+    }
+
+    pub async fn teams_has_msal_cache(&self) -> bool {
+        let Ok(tabs) = self.tabs().await else {
+            return false;
+        };
+        let Some(tab) = targets::app_tab(&tabs, App::Teams) else {
+            return false;
+        };
+        if tab.parked {
+            return false;
+        }
+        let expression = "(() => { let access = false, refresh = false; for (let i = 0; i < localStorage.length; i++) { const key = localStorage.key(i) || ''; if (key.includes('accesstoken')) access = true; if (key.includes('refreshtoken')) refresh = true; } return access && refresh; })()";
+        if let Some(bidi) = &self.inner.bidi {
+            let evaluate = tokio::time::timeout(
+                self.inner.timeouts.probe,
+                bidi.evaluate(&tab.id, expression),
+            );
+            return matches!(evaluate.await, Ok(Ok(Value::Bool(true))));
+        }
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/page/{}",
+            self.inner.config.port, tab.id
+        );
+        let params = json!({ "expression": expression, "returnByValue": true });
+        cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe)
+            .await
+            .ok()
+            .and_then(|value| value.pointer("/result/value")?.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// True when the app tab is signed in. For Work: the Teams page holds a still-valid access
+    /// token for IC3, plain or decrypted from a sealed cache entry; other fresh tokens count
+    /// only after `IC3_GRACE`. For Personal there is no IC3 token — ADR 0031 checks a fresh
+    /// auth.fl.teams access token in page storage instead. Key names and expired unsealed
+    /// entries do not count.
+    pub async fn teams_sign_in_ready(&self) -> bool {
+        if self.primary_app() == App::Personal {
+            let Ok(tabs) = self.tabs().await else {
+                return false;
+            };
+            let Some(tab) = targets::app_tab(&tabs, App::Personal) else {
+                return false;
+            };
+            if tab.parked {
+                return false;
+            }
+            return self.personal_sign_in_ready(tab).await;
+        }
+        use crate::sign_in_ready::{PageTokens, sign_in_ready};
+        let tokens = self.teams_page_tokens().await;
+        let Ok(mut wait) = self.inner.other_wait.lock() else {
+            return tokens == PageTokens::Ic3;
+        };
+        let waited = wait.is_some();
+        let ready = sign_in_ready(tokens, &mut wait, std::time::Instant::now());
+        if ready && tokens == PageTokens::OnlyOther && waited {
+            log::warn!(
+                "Teams has no chat (IC3) token after sign-in, going on with its other tokens"
+            );
+        }
+        ready
+    }
+
+    /// True when the Teams page holds a fresh access token of `realm` that the refused guest call
+    /// can use, or one cached at or after `since_ms`. Any other fresh token of that tenant does
+    /// not count: MFA often leaves those in the cache.
+    pub async fn teams_guest_sign_in_ready(&self, realm: &str, since_ms: u64) -> bool {
+        if tenant_start_url(realm).is_none() {
+            return false;
+        }
+        let expression = crate::sign_in_ready::guest_page_expression(realm, since_ms);
+        self.teams_page_flag(&expression).await
+    }
+
+    async fn teams_page_tokens(&self) -> crate::sign_in_ready::PageTokens {
+        use crate::sign_in_ready::PageTokens;
+        let Ok(tabs) = self.tabs().await else {
+            return PageTokens::None;
+        };
+        let Some(tab) = targets::app_tab(&tabs, App::Teams) else {
+            return PageTokens::None;
+        };
+        if tab.parked {
+            return PageTokens::None;
+        }
+        let tokens = self.page_tokens_of(tab).await;
+        // only forget when no tab at all is proxied, else a plain tab next to a proxied one
+        // would flip the flag on every poll. any fresh token shows the plain host works
+        if tokens != PageTokens::None && !targets::has_mcas_app_tab(&tabs) {
+            self.forget_mcas();
+        }
+        tokens
+    }
+
+    async fn page_tokens_of(&self, tab: &Tab) -> crate::sign_in_ready::PageTokens {
+        use crate::sign_in_ready::{PageTokens, page_tokens};
+        let expression = crate::sign_in_ready::PAGE_EXPRESSION.as_str();
+        if let Some(bidi) = &self.inner.bidi {
+            let evaluate = tokio::time::timeout(
+                self.inner.timeouts.probe,
+                bidi.evaluate(&tab.id, expression),
+            );
+            return match evaluate.await {
+                Ok(Ok(value)) => page_tokens(&value),
+                _ => PageTokens::None,
+            };
+        }
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/page/{}",
+            self.inner.config.port, tab.id
+        );
+        let params = json!({
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": true
+        });
+        cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe)
+            .await
+            .ok()
+            .and_then(|value| value.pointer("/result/value").cloned())
+            .map_or(PageTokens::None, |value| page_tokens(&value))
+    }
+
+    async fn teams_page_flag(&self, expression: &str) -> bool {
+        let Ok(tabs) = self.tabs().await else {
+            return false;
+        };
+        let Some(tab) = targets::app_tab(&tabs, App::Teams) else {
+            return false;
+        };
+        if tab.parked {
+            return false;
+        }
+        let value = if let Some(bidi) = &self.inner.bidi {
+            let evaluate = tokio::time::timeout(
+                self.inner.timeouts.probe,
+                bidi.evaluate(&tab.id, expression),
+            );
+            match evaluate.await {
+                Ok(Ok(value)) => value,
+                _ => return false,
+            }
+        } else {
+            let url = format!(
+                "ws://127.0.0.1:{}/devtools/page/{}",
+                self.inner.config.port, tab.id
+            );
+            let params = json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true
+            });
+            let Some(value) = cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe)
+                .await
+                .ok()
+                .and_then(|value| value.pointer("/result/value").cloned())
+            else {
+                return false;
+            };
+            value
+        };
+        crate::sign_in_ready::guest_sign_in_ready(&value)
+    }
+
+    /// Closes the login pages of `tenants` (Chromium only; Firefox keeps them). Returns how many.
+    pub async fn close_tenant_login_tabs(&self, tenants: &[String]) -> usize {
+        if self.inner.bidi.is_some() || tenants.is_empty() {
+            return 0;
+        }
+        let _guard = self.inner.operation.lock().await;
+        if self.port_taken().await {
+            return 0;
+        }
+        let Ok(response) =
+            http::request(self.inner.config.port, "GET", "/json/list", HTTP_TIMEOUT).await
+        else {
+            return 0;
+        };
+        let mut closed = 0;
+        for id in targets::tenant_login_tab_ids(&response.body, tenants) {
+            let path = format!("/json/close/{id}");
+            if http::request(self.inner.config.port, "GET", &path, HTTP_TIMEOUT)
+                .await
+                .is_ok()
+            {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Personal (`teams.live.com`) ready check: a fresh auth.fl.teams access token in page
+    /// storage (used by consumer authz inside the page). Bearers never leave the page (ADR 0031).
+    async fn personal_sign_in_ready(&self, tab: &Tab) -> bool {
+        let expression = PERSONAL_READY_EXPRESSION;
+        if let Some(bidi) = &self.inner.bidi {
+            let evaluate = tokio::time::timeout(
+                self.inner.timeouts.probe,
+                bidi.evaluate(&tab.id, expression),
+            );
+            return matches!(evaluate.await, Ok(Ok(Value::Bool(true))));
+        }
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/page/{}",
+            self.inner.config.port, tab.id
+        );
+        let params = json!({
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": true
+        });
+        cdp_call(&url, "Runtime.evaluate", params, self.inner.timeouts.probe)
+            .await
+            .ok()
+            .and_then(|value| value.pointer("/result/value")?.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub async fn login_window(&self) -> Result<(), BrowserError> {
+        // the window starts on the plain host, behind MCAS the sign-in redirects to the proxy
+        // by itself. So a user who is not behind MCAS anymore gets the plain origin back.
+        self.login_window_at(start_urls(self.inner.apps, false))
+            .await
+    }
+
+    /// The visible window, opened on `urls` unless it is already showing.
+    /// A guest sign-in passes that tenant's Teams URL.
+    pub async fn login_window_at(&self, urls: Vec<String>) -> Result<(), BrowserError> {
+        let _guard = self.inner.operation.lock().await;
+        if self.is_visible_managed() && self.is_running().await && !self.port_taken().await {
+            return Ok(());
+        }
+        self.inner.wanted.store(true, Ordering::SeqCst);
+        self.stop_locked(false).await?;
+        self.launch_with_urls_locked(false, urls).await
+    }
+
+    pub async fn headless(&self) -> Result<(), BrowserError> {
+        self.headless_on(start_urls(self.inner.apps, self.behind_mcas()))
+            .await
+    }
+
+    /// Headless again, with Teams opened in `tenant_id` so the shared tab stays in the guest org
+    /// after its sign-in window hides. A plain load (`teams.cloud.microsoft/` without `tenantId`)
+    /// is the home org.
+    pub async fn headless_on_tenant(&self, tenant_id: &str) -> Result<(), BrowserError> {
+        self.headless_on(start_urls_for_tenant(self.behind_mcas(), tenant_id))
+            .await
+    }
+
+    async fn headless_on(&self, urls: Vec<String>) -> Result<(), BrowserError> {
+        let _guard = self.inner.operation.lock().await;
+        if self.inner.config.mode_file.exists()
+            && self.mode() == Mode::Headless
+            && self.is_running().await
+            && !self.port_taken().await
+        {
+            return Ok(());
+        }
+        self.inner.wanted.store(true, Ordering::SeqCst);
+        self.stop_locked(false).await?;
+        self.launch_with_urls_locked(true, urls).await
+    }
+
+    pub async fn stop(&self) -> Result<(), BrowserError> {
+        let _guard = self.inner.operation.lock().await;
+        self.inner.wanted.store(false, Ordering::SeqCst);
+        self.stop_locked(false).await
+    }
+
+    /// Like [`Browser::stop`], but kills the listener when it does not close in time.
+    /// `Ok` only when nothing listens on the port any more.
+    pub async fn stop_or_kill(&self) -> Result<(), BrowserError> {
+        let _guard = self.inner.operation.lock().await;
+        self.inner.wanted.store(false, Ordering::SeqCst);
+        self.stop_locked(true).await
+    }
+
+    pub(crate) fn is_wanted(&self) -> bool {
+        self.inner.wanted.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_wanted(&self, wanted: bool) {
+        self.inner.wanted.store(wanted, Ordering::SeqCst);
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.inner.operation.try_lock().is_err()
+    }
+
+    async fn version(&self) -> Option<VersionInfo> {
+        let response = http::request(
+            self.inner.config.port,
+            "GET",
+            "/json/version",
+            Duration::from_secs(2),
+        )
+        .await
+        .ok()?;
+        targets::parse_version(&response.body).ok()
+    }
+
+    /// The browser-level DevTools socket of this profile's browser while the app wants it, on the
+    /// loopback port the app checked: never an address the port's answer points elsewhere.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn devtools_url(&self) -> Option<String> {
+        if !self.is_wanted() {
+            return None;
+        }
+        let Some(info) = self.version().await else {
+            self.forget_owner();
+            return None;
+        };
+        if self.port_taken().await {
+            return None;
+        }
+        let path = url::Url::parse(&info.websocket_url).ok()?.path().to_owned();
+        path.starts_with("/devtools/browser/")
+            .then(|| format!("ws://127.0.0.1:{}{path}", self.inner.config.port))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn launches(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.launches.subscribe()
+    }
+
+    fn mode(&self) -> Mode {
+        std::fs::read_to_string(&self.inner.config.mode_file)
+            .map(|content| Mode::from_mode_file(&content))
+            .unwrap_or(Mode::Visible)
+    }
+
+    async fn ensure_tabs_locked(&self) -> Result<(), BrowserError> {
+        let tabs = self.tabs().await?;
+        let from_teams = self.from_teams(&tabs).await;
+        let sign_in_pending = targets::sign_in_pending(&tabs, self.inner.apps, &from_teams);
+        for app in self.inner.apps.iter().copied() {
+            if targets::app_tab(&tabs, app).is_none() && !sign_in_pending {
+                self.open_tab(app).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn jitter(&self) -> Duration {
+        let timeouts = &self.inner.timeouts;
+        jitter_between(timeouts.jitter_min, timeouts.jitter_max, random_u64())
+    }
+
+    async fn dedupe_app_tabs_locked(&self) {
+        let _ = self.try_dedupe_app_tabs().await;
+    }
+
+    async fn try_dedupe_app_tabs(&self) -> Result<(), BrowserError> {
+        let tabs = self.tabs().await?;
+        if let Some(bidi) = &self.inner.bidi {
+            for id in targets::closable_tab_ids(&tabs, self.inner.apps, &Default::default()) {
+                bidi.close_tab(&id).await?;
+            }
+            return Ok(());
+        }
+        let info = self
+            .version()
+            .await
+            .ok_or_else(|| BrowserError::NoBrowser(self.inner.config.port.to_string()))?;
+        let result = cdp_call(
+            &info.websocket_url,
+            "Target.getTargets",
+            json!({}),
+            CDP_TIMEOUT,
+        )
+        .await?;
+        let attached = targets::attached_target_ids(&result);
+        for id in targets::closable_tab_ids(&tabs, self.inner.apps, &attached) {
+            let path = format!("/json/close/{id}");
+            http::request(self.inner.config.port, "GET", &path, HTTP_TIMEOUT).await?;
+        }
+        Ok(())
+    }
+
+    async fn open_tab(&self, app: App) -> Result<(), BrowserError> {
+        self.open_url(&app.start_url(self.behind_mcas())).await
+    }
+
+    async fn open_url(&self, url: &str) -> Result<(), BrowserError> {
+        if let Some(bidi) = &self.inner.bidi {
+            return tokio::time::timeout(OPEN_TAB_TIMEOUT, bidi.open_tab(url))
+                .await
+                .map_err(|_| BrowserError::Cdp("opening the app tab timed out".into()))?;
+        }
+        let path = format!("/json/new?{url}");
+        let response =
+            http::request(self.inner.config.port, "PUT", &path, OPEN_TAB_TIMEOUT).await?;
+        if response.status != 200 {
+            return Err(BrowserError::Http(format!(
+                "PUT /json/new returned {}",
+                response.status
+            )));
+        }
+        Ok(())
+    }
+
+    async fn launch_locked(&self, headless: bool) -> Result<(), BrowserError> {
+        self.launch_with_urls_locked(headless, start_urls(self.inner.apps, self.behind_mcas()))
+            .await
+    }
+
+    async fn launch_with_urls_locked(
+        &self,
+        headless: bool,
+        start_urls: Vec<String>,
+    ) -> Result<(), BrowserError> {
+        let config = &self.inner.config;
+        tokio::time::sleep(self.jitter()).await;
+        if self.is_running().await {
+            if self.port_taken().await {
+                return Err(BrowserError::PortTaken(config.port));
+            }
+            return Err(BrowserError::PortBusy(config.port));
+        }
+        let hint = self.inner.login_hint.get().and_then(|hint| hint());
+        let request = LaunchRequest {
+            headless,
+            start_urls: with_login_hint(start_urls, hint.as_deref()),
+        };
+        self.forget_owner();
+        self.inner.launcher.spawn(&request)?;
+        self.inner.launches.send_modify(|launches| *launches += 1);
+        let mode = if headless {
+            Mode::Headless
+        } else {
+            Mode::Visible
+        };
+        if let Some(parent) = config.mode_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&config.mode_file, mode.file_content())?;
+        self.wait_until_running().await?;
+        if let Some(bidi) = &self.inner.bidi
+            && request
+                .start_urls
+                .iter()
+                .all(|url| targets::is_app_url(url))
+            && let Err(error) = bidi.note_launched().await
+        {
+            log::warn!("could not note the launched tabs: {error}");
+        }
+        self.open_ignored_start_urls(&request.start_urls).await
+    }
+
+    /// Opens the start URLs as tabs when the browser showed its own startup page instead.
+    /// Best effort: the browser is already up, so a failure here only logs; `ensure_tabs` and the
+    /// watchdog open a missing app tab later.
+    async fn open_ignored_start_urls(&self, start_urls: &[String]) -> Result<(), BrowserError> {
+        if let Err(error) = self.try_open_ignored_start_urls(start_urls).await {
+            log::warn!("could not check the browser's start tabs: {error}");
+        }
+        Ok(())
+    }
+
+    async fn try_open_ignored_start_urls(&self, start_urls: &[String]) -> Result<(), BrowserError> {
+        let deadline = tokio::time::Instant::now() + START_TAB_WAIT;
+        let poll = self.inner.timeouts.poll;
+        let tabs = loop {
+            let tabs = self.tabs().await?;
+            if targets::start_tabs_settled(&tabs) || tokio::time::Instant::now() >= deadline {
+                break tabs;
+            }
+            tokio::time::sleep(poll).await;
+        };
+        if !targets::start_urls_ignored(&tabs) {
+            return Ok(());
+        }
+        // A browser may list its own page a moment before the command-line tabs: look again.
+        tokio::time::sleep(poll * 2).await;
+        if !targets::start_urls_ignored(&self.tabs().await?) {
+            return Ok(());
+        }
+        log::info!("the browser ignored its start URLs: opening them as tabs");
+        for url in start_urls {
+            if let Err(error) = self.open_url(url).await {
+                log::warn!("could not open a start URL as a tab: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn wait_until_stopped(&self) -> bool {
+        let timeouts = &self.inner.timeouts;
+        let deadline = tokio::time::Instant::now() + timeouts.stop;
+        while tokio::time::Instant::now() < deadline && self.is_running().await {
+            tokio::time::sleep(timeouts.poll).await;
+        }
+        !self.is_running().await
+    }
+
+    async fn wait_until_running(&self) -> Result<(), BrowserError> {
+        let timeouts = &self.inner.timeouts;
+        let deadline = tokio::time::Instant::now() + timeouts.start;
+        while tokio::time::Instant::now() < deadline {
+            // The owner is told only once the port answers; checked before, a listener that
+            // binds in between would pass.
+            if self.is_running().await {
+                if self.port_taken().await {
+                    return Err(BrowserError::PortTaken(self.inner.config.port));
+                }
+                return Ok(());
+            }
+            tokio::time::sleep(timeouts.poll).await;
+        }
+        Err(BrowserError::StartTimeout {
+            port: self.inner.config.port,
+            seconds: timeouts.start.as_secs(),
+        })
+    }
+
+    /// A Firefox that still holds the session of an earlier, crashed app run cannot be driven;
+    /// restart it so this process gets the session.
+    async fn adopt_session_locked(&self) -> Result<(), BrowserError> {
+        let Some(bidi) = &self.inner.bidi else {
+            return Ok(());
+        };
+        match bidi.connect().await {
+            Err(BrowserError::SessionTaken(_)) => {
+                self.stop_locked(true).await?;
+                self.launch_locked(true).await
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Asks the browser to quit: Chromium over CDP, Firefox through its BiDi session and then
+    /// SIGTERM, which also stops a Firefox whose session another process holds.
+    async fn close_gracefully(&self) {
+        if let Some(bidi) = &self.inner.bidi {
+            // The window that just signed in is stopped to go headless: keep its MSAL key first.
+            let budget = self.inner.timeouts.msal_key;
+            match tokio::time::timeout(budget, crate::bidi_transport::keep_msal_cache_key(bidi))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!("MSAL cache key not kept across the restart: {error}"),
+                Err(_) => {
+                    log::warn!("MSAL cache key not kept within the {budget:?} stop budget")
+                }
+            }
+            let launcher = self.inner.launcher.clone();
+            let port = self.inner.config.port;
+            let pid = {
+                let launcher = launcher.clone();
+                tokio::task::spawn_blocking(move || launcher.browser_pid(port))
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            let asked_at = std::time::Instant::now();
+            // NOTE: https://w3c.github.io/webdriver-bidi/#command-browser-close closes the
+            // connections in parallel with the answer, so a dropped connection still means a quit.
+            let asked =
+                match tokio::time::timeout(QUIT_ANSWER, crate::bidi_transport::quit(bidi)).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(BrowserError::SessionTaken(_) | BrowserError::NoBrowser(_))) => false,
+                    Ok(Err(error)) => {
+                        log::info!("browser.close: {error}");
+                        true
+                    }
+                    Err(_) => {
+                        log::warn!("browser.close got no answer within {QUIT_ANSWER:?}");
+                        true
+                    }
+                };
+            let term_at = if asked {
+                asked_at + QUIT_GRACE
+            } else {
+                asked_at
+            };
+            let give_up = asked_at + crate::process::EXIT_WAIT;
+            let _ = tokio::task::spawn_blocking(move || match pid {
+                Some(pid) => launcher.stop_pid(&pid, term_at, give_up),
+                None => {
+                    std::thread::sleep(
+                        term_at.saturating_duration_since(std::time::Instant::now()),
+                    );
+                    launcher.terminate_listener(port)
+                }
+            })
+            .await;
+        } else if let Some(info) = self.version().await {
+            let budget = self.inner.timeouts.msal_key;
+            if let Err(error) =
+                tokio::time::timeout(budget, keep_msal_cache_key(&info.websocket_url)).await
+            {
+                log::warn!("MSAL cache key not kept within the {budget:?} stop budget: {error}");
+            }
+            close_over_cdp(&info.websocket_url).await;
+        }
+    }
+
+    /// True when another program answers on the port: it is never driven, adopted, closed or
+    /// killed. A listener whose owner cannot be told is taken as this profile's browser.
+    pub async fn port_taken(&self) -> bool {
+        let port = self.inner.config.port;
+        if !crate::launch::answers(port).await {
+            self.forget_owner();
+            return false;
+        }
+        let cached = self.inner.owner.lock().ok().and_then(|owner| *owner);
+        match cached {
+            Some(Owner::Other) => return true,
+            // While this browser runs it holds the port, so no other program can listen on it.
+            Some(Owner::This { pid }) if self.inner.launcher.alive(pid) => return false,
+            _ => {}
+        }
+        let launcher = self.inner.launcher.clone();
+        let owner = tokio::task::spawn_blocking(move || launcher.runs_own_profile(port))
+            .await
+            .ok()
+            .flatten();
+        if let Ok(mut cached) = self.inner.owner.lock() {
+            *cached = owner;
+        }
+        owner == Some(Owner::Other)
+    }
+
+    fn forget_owner(&self) {
+        if let Ok(mut owner) = self.inner.owner.lock() {
+            *owner = None;
+        }
+    }
+
+    async fn stop_locked(&self, kill_fallback: bool) -> Result<(), BrowserError> {
+        self.forget_owner();
+        if !self.is_running().await || self.port_taken().await {
+            return Ok(());
+        }
+        self.forget_owner();
+        self.close_gracefully().await;
+        let timeouts = &self.inner.timeouts;
+        if !self.wait_until_stopped().await {
+            if self.port_taken().await {
+                return Err(BrowserError::PortTaken(self.inner.config.port));
+            }
+            if kill_fallback {
+                let launcher = self.inner.launcher.clone();
+                let port = self.inner.config.port;
+                let _ = tokio::task::spawn_blocking(move || launcher.kill_listener(port)).await;
+                self.wait_until_stopped().await;
+            }
+        }
+        self.forget_owner();
+        if self.is_running().await {
+            return Err(BrowserError::StopTimeout {
+                port: self.inner.config.port,
+                seconds: timeouts.stop.as_secs(),
+            });
+        }
+        // the profile lock is released a moment after the debugging port closes
+        tokio::time::sleep(timeouts.profile_release).await;
+        Ok(())
+    }
+}
+
+async fn cdp_call(
+    websocket_url: &str,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, BrowserError> {
+    let exchange = async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(websocket_url)
+            .await
+            .map_err(|error| BrowserError::Cdp(error.to_string()))?;
+        let request = json!({ "id": 1, "method": method, "params": params });
+        socket
+            .send(Message::text(request.to_string()))
+            .await
+            .map_err(|error| BrowserError::Cdp(error.to_string()))?;
+        while let Some(message) = socket.next().await {
+            let Message::Text(text) =
+                message.map_err(|error| BrowserError::Cdp(error.to_string()))?
+            else {
+                continue;
+            };
+            let Ok(reply) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if reply["id"] != 1 {
+                continue;
+            }
+            if let Some(error) = reply.get("error") {
+                return Err(BrowserError::Cdp(format!(
+                    "{method}: {}",
+                    error["message"].as_str().unwrap_or("error")
+                )));
+            }
+            return Ok(reply["result"].clone());
+        }
+        Err(BrowserError::Cdp(format!("{method}: connection closed")))
+    };
+    tokio::time::timeout(timeout, exchange)
+        .await
+        .map_err(|_| BrowserError::Cdp(format!("{method} timed out")))?
+}
+
+/// Gives MSAL's session-cookie cache key an expiry so the next start can still read the token
+/// cache (#84). Best effort: a failure only means one more sign-in, so it is logged and the stop goes on.
+async fn keep_msal_cache_key(websocket_url: &str) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let outcome = async {
+        let cookies = cdp_call(websocket_url, "Storage.getCookies", json!({}), CDP_TIMEOUT).await?;
+        let Some(params) = session::msal_key::persisted_key_cookies(&cookies, now_secs) else {
+            return Ok(());
+        };
+        cdp_call(websocket_url, "Storage.setCookies", params, CDP_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+    .await;
+    if let Err(error) = outcome {
+        log::warn!("MSAL cache key not kept across the restart: {error}");
+    }
+}
+
+async fn close_over_cdp(websocket_url: &str) {
+    let Ok(Ok((mut socket, _))) = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio_tungstenite::connect_async(websocket_url),
+    )
+    .await
+    else {
+        return;
+    };
+    let _ = socket
+        .send(Message::text(r#"{"id":1,"method":"Browser.close"}"#))
+        .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        futures_util::StreamExt::next(&mut socket),
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_stays_in_range() {
+        let (min, max) = (Duration::from_millis(500), Duration::from_secs(2));
+        assert_eq!(jitter_between(min, max, 0), min);
+        assert_eq!(jitter_between(min, max, 1500), max);
+        assert_eq!(jitter_between(min, max, 1501), Duration::from_millis(500));
+        assert_eq!(jitter_between(min, min, 99), min);
+        assert!((0..50).all(|seed| (min..=max).contains(&jitter_between(
+            min,
+            max,
+            random_u64().wrapping_add(seed)
+        ))));
+    }
+
+    #[test]
+    fn a_guest_tenant_opens_teams_in_that_tenant_and_nothing_else() {
+        assert_eq!(
+            tenant_start_url("aaaa-01").as_deref(),
+            Some("https://teams.cloud.microsoft/?tenantId=aaaa-01")
+        );
+        assert_eq!(tenant_start_url("x&y"), None);
+        assert_eq!(tenant_start_url(""), None);
+        assert_eq!(
+            start_urls_for_tenant(false, "aaaa-01"),
+            ["https://teams.cloud.microsoft/?tenantId=aaaa-01"]
+        );
+        assert_eq!(
+            start_urls_for_tenant(true, "aaaa-01"),
+            ["https://teams.cloud.microsoft.mcas.ms/?tenantId=aaaa-01"]
+        );
+        assert_eq!(
+            start_urls_for_tenant(false, "not a tenant"),
+            start_urls(&APPS, false)
+        );
+    }
+
+    #[test]
+    fn only_teams_starts() {
+        assert_eq!(start_urls(&APPS, false), ["https://teams.cloud.microsoft/"]);
+        assert_eq!(
+            start_urls(&APPS, true),
+            ["https://teams.cloud.microsoft.mcas.ms/"]
+        );
+        assert_eq!(
+            start_urls(&crate::targets::PERSONAL_APPS, false),
+            ["https://teams.live.com/"]
+        );
+    }
+
+    #[test]
+    fn personal_ready_expression_checks_for_an_auth_fl_teams_access_token() {
+        assert!(PERSONAL_READY_EXPRESSION.contains("auth\\.fl\\.teams\\.microsoft\\.com"));
+        assert!(PERSONAL_READY_EXPRESSION.contains("AccessToken"));
+        assert!(PERSONAL_READY_EXPRESSION.contains("expiresOn"));
+    }
+
+    #[test]
+    fn the_known_account_rides_on_the_teams_start_urls() {
+        let hint = Some("Ada+Lovelace@contoso.example");
+        assert_eq!(
+            with_login_hint(start_urls(&APPS, false), hint),
+            ["https://teams.cloud.microsoft/?login_hint=Ada%2BLovelace%40contoso.example"]
+        );
+        assert_eq!(
+            with_login_hint(start_urls_for_tenant(true, "aaaa-01"), hint),
+            [
+                "https://teams.cloud.microsoft.mcas.ms/?tenantId=aaaa-01&login_hint=Ada%2BLovelace%40contoso.example"
+            ]
+        );
+        let other = vec!["https://outlook.cloud.microsoft/mail/".to_owned()];
+        assert_eq!(with_login_hint(other.clone(), hint), other);
+        assert_eq!(
+            with_login_hint(start_urls(&APPS, false), None),
+            start_urls(&APPS, false)
+        );
+        assert_eq!(
+            with_login_hint(start_urls(&APPS, false), Some(" ")),
+            start_urls(&APPS, false)
+        );
+        assert_eq!(
+            with_login_hint(start_urls(&APPS, false), Some("not-a-name")),
+            start_urls(&APPS, false)
+        );
+    }
+
+    #[test]
+    fn mcas_marker_sits_next_to_the_mode_file_and_comes_and_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode_file = dir.path().join("rusty-teams-chrome.mode");
+        let marker = mode_file.with_extension("mcas");
+        assert!(marker.ends_with("rusty-teams-chrome.mcas"));
+        write_mcas_marker(&marker).unwrap();
+        assert!(marker.exists());
+        remove_mcas_marker(&marker).unwrap();
+        assert!(!marker.exists());
+        // removing twice is not an error
+        remove_mcas_marker(&marker).unwrap();
+    }
+}

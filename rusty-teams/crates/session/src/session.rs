@@ -1,0 +1,952 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::time::{Instant, sleep};
+
+use crate::app::App;
+use crate::error::{Error, Result};
+use crate::events::TabControl;
+use crate::native::NativeHttp;
+use crate::request::{ApiResponse, Method, Outcome, Request, WireRequest, WireResult};
+use crate::scope::Scope;
+use crate::trace::{self, Phase, RequestTrace, seconds};
+use crate::transport::{CdpTransport, Transport};
+use crate::trusted_url::may_carry_credentials;
+
+pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:9222";
+pub const UNSEAL_SCRIPT: &str = include_str!("../assets/unseal.js");
+pub(crate) static FETCH_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| include_str!("../assets/fetch.js").replace("__UNSEAL__", UNSEAL_SCRIPT));
+pub(crate) const NOT_GRANTED_PREFIX: &str = "the app is not granted";
+const MAX_DOWNLOAD_BYTES: u64 = 60 * 1024 * 1024;
+const DEFAULT_CONCURRENCY: usize = 6;
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub refresh_margin: Duration,
+    pub token_wait: Duration,
+    /// After a wait for a scope's token times out, further requests for it fail without waiting for this long.
+    pub token_cooldown: Duration,
+    pub token_poll: Duration,
+    pub evaluate_timeout: Duration,
+    pub max_throttle_retries: usize,
+    pub max_retry_wait: Duration,
+    pub default_retry_wait: Duration,
+    pub unauthorized_reload_wait: Duration,
+    pub native_http: bool,
+    /// Which Teams surfaces this session attaches to.
+    pub apps: &'static [App],
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        SessionConfig {
+            refresh_margin: Duration::from_secs(120),
+            token_wait: Duration::from_secs(60),
+            token_cooldown: Duration::from_secs(180),
+            token_poll: Duration::from_secs(3),
+            evaluate_timeout: Duration::from_secs(60),
+            max_throttle_retries: 3,
+            max_retry_wait: Duration::from_secs(30),
+            default_retry_wait: Duration::from_secs(2),
+            unauthorized_reload_wait: Duration::from_secs(5),
+            native_http: false,
+            apps: &App::ALL,
+        }
+    }
+}
+
+impl SessionConfig {
+    /// Work path: requests go out from Rust unless TEAMS_PAGE_FETCH is set.
+    pub fn for_app() -> Self {
+        SessionConfig {
+            native_http: std::env::var_os("TEAMS_PAGE_FETCH").is_none(),
+            apps: &App::ALL,
+            ..SessionConfig::default()
+        }
+    }
+
+    /// Personal Teams Free: page-fetch only, `teams.live.com` tab (ADR 0031).
+    pub fn for_personal() -> Self {
+        SessionConfig {
+            native_http: false,
+            apps: &App::PERSONAL,
+            ..SessionConfig::default()
+        }
+    }
+}
+
+#[derive(Default)]
+struct TokenSearch {
+    refresh_error: Option<String>,
+    pages: Vec<String>,
+    ungranted: HashSet<App>,
+}
+
+#[derive(Clone)]
+pub struct Session {
+    pub(crate) transport: Arc<dyn Transport>,
+    pub(crate) config: SessionConfig,
+    tabs: Arc<HashMap<App, Mutex<Option<TabControl>>>>,
+    /// How many batches currently retry a 401 and need a forced token refresh.
+    force_refresh: Arc<AtomicUsize>,
+    /// Scope -> end of the cooldown after a token wait that found nothing.
+    no_token_until: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Scope -> lock held by the one caller that reloads and waits for its token.
+    token_waits: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    native: Option<Arc<NativeHttp>>,
+    tenant: Option<Arc<str>>,
+}
+
+impl Session {
+    pub async fn connect(endpoint: &str) -> Result<Self> {
+        Self::connect_with(endpoint, SessionConfig::default()).await
+    }
+
+    pub async fn connect_with(endpoint: &str, config: SessionConfig) -> Result<Self> {
+        Self::with_transport(Arc::new(CdpTransport::new(endpoint)), config).await
+    }
+
+    pub async fn with_transport(
+        transport: Arc<dyn Transport>,
+        config: SessionConfig,
+    ) -> Result<Self> {
+        transport.check().await?;
+        let tabs = Arc::new(
+            config
+                .apps
+                .iter()
+                .copied()
+                .map(|app| (app, Mutex::new(None)))
+                .collect(),
+        );
+        Ok(Session {
+            native: native_http(&config),
+            tenant: None,
+            transport,
+            config,
+            // The personal path runs a narrower app set, so the queue follows the config.
+            tabs,
+            force_refresh: Arc::new(AtomicUsize::new(0)),
+            no_token_until: Arc::default(),
+            token_waits: Arc::default(),
+        })
+    }
+
+    fn page_connections() -> Arc<HashMap<App, Mutex<Option<TabControl>>>> {
+        Arc::new(
+            App::ALL
+                .into_iter()
+                .map(|app| (app, Mutex::new(None)))
+                .collect(),
+        )
+    }
+
+    /// Opens independent command connections to the same signed-in pages, on first use.
+    /// Clones of the returned session share its queue and still serialize with each other.
+    pub fn with_independent_page_queue(&self) -> Session {
+        Session {
+            tabs: Self::page_connections(),
+            ..self.clone()
+        }
+    }
+
+    /// The same browser session with tokens for `tenant_id`, e.g. a tenant the account is a guest in.
+    /// Tokens are held apart from the home tenant's, so both can run side by side.
+    pub fn in_tenant(&self, tenant_id: &str) -> Session {
+        Session {
+            native: native_http(&self.config),
+            force_refresh: Arc::new(AtomicUsize::new(0)),
+            no_token_until: Arc::default(),
+            token_waits: Arc::default(),
+            tenant: Some(tenant_id.to_ascii_lowercase().into()),
+            ..self.clone()
+        }
+    }
+
+    /// The tenant set with [`Session::in_tenant`]; `None` is the account's home tenant.
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
+
+    pub async fn request(
+        &self,
+        method: Method,
+        url: &str,
+        scope: &Scope,
+        body: Option<Value>,
+    ) -> Result<ApiResponse> {
+        let request = Request {
+            method,
+            body,
+            ..Request::get(url)
+        };
+        self.send(request, scope).await
+    }
+
+    pub async fn send(&self, request: Request, scope: &Scope) -> Result<ApiResponse> {
+        let url = request.url.clone();
+        let response = self.batch(&[request], scope).await?.remove(0);
+        if response.status >= 400 || response.status == 0 {
+            return Err(Error::api(response.status, &url, response.body));
+        }
+        Ok(response)
+    }
+
+    /// Requests with credentials to a host outside [`crate::trusted_url::MICROSOFT_HOSTS`] answer status 0 and are never sent.
+    pub async fn batch(&self, requests: &[Request], scope: &Scope) -> Result<Vec<ApiResponse>> {
+        self.batch_with(requests, scope, None).await
+    }
+
+    /// [`Session::batch`] that writes each attempt, token fetch, new connection and wait to `trace`.
+    pub async fn batch_traced(
+        &self,
+        requests: &[Request],
+        scope: &Scope,
+        trace: &RequestTrace,
+    ) -> Result<Vec<ApiResponse>> {
+        self.batch_with(requests, scope, Some(trace)).await
+    }
+
+    async fn batch_with(
+        &self,
+        requests: &[Request],
+        scope: &Scope,
+        trace: Option<&RequestTrace>,
+    ) -> Result<Vec<ApiResponse>> {
+        let mut results: Vec<Option<ApiResponse>> = vec![None; requests.len()];
+        let mut pending: Vec<usize> = Vec::with_capacity(requests.len());
+        for (index, request) in requests.iter().enumerate() {
+            if request.anonymous || may_carry_credentials(&request.url) {
+                pending.push(index);
+            } else {
+                results[index] = Some(refused_untrusted_host());
+            }
+        }
+        // A batch dropped during the reload wait must not leave every later request refreshing its token.
+        let mut forced = ForcedRefresh::new(&self.force_refresh);
+        let cancellation = trace.map(RequestTrace::cancellation);
+        for attempt in 0..=self.config.max_throttle_retries {
+            if pending.is_empty() {
+                break;
+            }
+            let batch: Vec<&Request> = pending.iter().map(|&index| &requests[index]).collect();
+            if let Some(trace) = trace {
+                trace.begin(attempt + 1);
+            }
+            let outcome = trace::attempt(trace, self.run_with_fresh_token(&batch, scope)).await;
+            let (answers, path) = match outcome {
+                Ok(done) => done,
+                Err(error) => {
+                    if let Some(trace) = trace {
+                        trace.failed();
+                    }
+                    if let Some(cancellation) = cancellation {
+                        cancellation.done();
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(trace) = trace {
+                let statuses: Vec<u16> = answers.iter().map(|answer| answer.status).collect();
+                trace.finish(&statuses, path == Path::Page);
+                trace.set_phase(Phase::RetryWait);
+            }
+            let unauthorized_first_try =
+                attempt == 0 && answers.iter().any(|answer| answer.status == 401);
+            if unauthorized_first_try {
+                // A CAE-revoked token stays unexpired in the app cache, so only a refresh-token grant replaces it.
+                forced.arm();
+                if let Some(trace) = trace {
+                    trace.record(format!(
+                        "401: reload + {} s",
+                        seconds(self.config.unauthorized_reload_wait)
+                    ));
+                }
+                self.reload_all().await;
+                sleep(self.config.unauthorized_reload_wait).await;
+                self.drop_all().await;
+            }
+            let mut retry = Vec::new();
+            let mut throttled_any = false;
+            for (&index, answer) in pending.iter().zip(answers) {
+                throttled_any |= answer.status == 429;
+                let throttled = answer.status == 429 || (attempt == 0 && answer.status == 401);
+                results[index] = Some(answer);
+                if throttled {
+                    retry.push(index);
+                }
+            }
+            if !unauthorized_first_try {
+                forced.release();
+            }
+            if retry.is_empty() || attempt == self.config.max_throttle_retries {
+                break;
+            }
+            let wait = retry
+                .iter()
+                .filter_map(|&index| results[index].as_ref())
+                .map(|answer| {
+                    retry_wait(
+                        answer.retry_after.as_deref(),
+                        self.config.default_retry_wait,
+                    )
+                })
+                .max()
+                .unwrap_or_default()
+                .min(self.config.max_retry_wait);
+            if let Some(trace) = trace {
+                let why = if throttled_any {
+                    "429: wait"
+                } else {
+                    "retry wait"
+                };
+                trace.record(format!("{why} {} s", seconds(wait)));
+            }
+            sleep(wait).await;
+            pending = retry;
+        }
+        if let Some(cancellation) = cancellation {
+            cancellation.done();
+        }
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Keeps the app tab where it is until the guard drops, e.g. for the length of a call.
+    pub fn hold_tab(&self, app: App) -> TabHold {
+        self.transport.hold(app, true);
+        TabHold {
+            transport: self.transport.clone(),
+            app,
+        }
+    }
+
+    pub async fn close(&self) {
+        self.drop_all().await;
+    }
+
+    async fn run_with_fresh_token(
+        &self,
+        requests: &[&Request],
+        scope: &Scope,
+    ) -> Result<(Vec<ApiResponse>, Path)> {
+        let results = self.find_token_and_run(requests, scope).await?;
+        self.no_token_until
+            .lock()
+            .unwrap()
+            .remove(&scope.to_string());
+        Ok(results)
+    }
+
+    async fn find_token_and_run(
+        &self,
+        requests: &[&Request],
+        scope: &Scope,
+    ) -> Result<(Vec<ApiResponse>, Path)> {
+        if let Some(native) = &self.native
+            && let Some(results) = native
+                .run(
+                    self,
+                    requests,
+                    scope,
+                    self.force_refresh.load(Ordering::SeqCst) > 0,
+                )
+                .await
+        {
+            return Ok((results, Path::Native));
+        }
+        if let Some(trace) = trace::current() {
+            trace.set_phase(Phase::Page);
+        }
+        let mut search = TokenSearch::default();
+        if let Some(results) = self.run_in_any_tab(requests, scope, &mut search).await? {
+            return Ok((results, Path::Page));
+        }
+        if search.ungranted.len() == self.config.apps.len() {
+            return Err(Error::LoginRequired(format!(
+                "the Teams web app is not granted {scope}"
+            )));
+        }
+        // A consumer account refusal is permanent. Reloading the tab would spin the sign-in page.
+        if let Some(reason) = &search.refresh_error
+            && crate::is_consumer_token_refused(reason)
+        {
+            return Err(Error::NoFreshToken {
+                scope: scope.to_string(),
+                detail: format!(" (token refresh failed in {reason})"),
+            });
+        }
+        // A guest tenant's refusal does not heal by waiting, and a reload would reload the home org's tabs.
+        let refused_guest = self.tenant().is_some()
+            && search
+                .refresh_error
+                .as_deref()
+                .is_some_and(crate::error::is_refusal);
+        if !refused_guest {
+            // One caller per scope reloads and waits; the rest queue here, then see its result or the cooldown.
+            let turn = self
+                .token_waits
+                .lock()
+                .unwrap()
+                .entry(scope.to_string())
+                .or_default()
+                .clone();
+            let _turn = match turn.try_lock() {
+                Ok(turn) => turn,
+                Err(_) => {
+                    if let Some(trace) = trace::current() {
+                        trace.set_phase(Phase::TokenQueue);
+                    }
+                    let turn = turn.lock().await;
+                    if let Some(trace) = trace::current() {
+                        trace.set_phase(Phase::Page);
+                    }
+                    // The caller ahead of us may have found the token.
+                    if let Some(results) = self.run_in_any_tab(requests, scope, &mut search).await?
+                    {
+                        return Ok((results, Path::Page));
+                    }
+                    turn
+                }
+            };
+            let cooling_down = self
+                .no_token_until
+                .lock()
+                .unwrap()
+                .get(&scope.to_string())
+                .is_some_and(|until| Instant::now() < *until);
+            if !cooling_down {
+                if let Some(trace) = trace::current() {
+                    trace.set_phase(Phase::TokenReload);
+                }
+                self.reload_all().await;
+                let deadline = Instant::now() + self.config.token_wait;
+                while Instant::now() < deadline {
+                    sleep(self.config.token_poll).await;
+                    self.drop_all().await;
+                    if let Some(results) = self.run_in_any_tab(requests, scope, &mut search).await?
+                    {
+                        return Ok((results, Path::Page));
+                    }
+                }
+                self.no_token_until.lock().unwrap().insert(
+                    scope.to_string(),
+                    Instant::now() + self.config.token_cooldown,
+                );
+            }
+        }
+        let diagnosis = self.transport.diagnose().await?;
+        if diagnosis.login_pending {
+            return Err(Error::LoginRequired("sign in in the browser window".into()));
+        }
+        if !diagnosis.app_tab_open {
+            return Err(Error::NoAppTab);
+        }
+        let mut detail = search
+            .refresh_error
+            .map(|reason| format!(" (token refresh failed in {reason})"))
+            .unwrap_or_default();
+        if !search.pages.is_empty() {
+            detail.push_str(&format!(" [{}]", search.pages.join("; ")));
+        }
+        Err(Error::NoFreshToken {
+            scope: scope.to_string(),
+            detail,
+        })
+    }
+
+    async fn run_in_any_tab(
+        &self,
+        requests: &[&Request],
+        scope: &Scope,
+        search: &mut TokenSearch,
+    ) -> Result<Option<Vec<ApiResponse>>> {
+        let payload = self.payload(requests, scope);
+        let expression = format!("({})({payload})", FETCH_SCRIPT.as_str());
+        let has_write = requests.iter().any(|request| request.method != Method::Get);
+        for app in self.config.apps.iter().copied() {
+            let outcome = match self.evaluate_in(app, &expression).await {
+                Ok(Some(value)) => value,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.drop_connection(app).await;
+                    if has_write {
+                        return Err(Error::WriteInterrupted(error.to_string()));
+                    }
+                    continue;
+                }
+            };
+            let outcome: Outcome = serde_json::from_value(outcome)
+                .map_err(|error| Error::Cdp(format!("unexpected page answer: {error}")))?;
+            if let Some(results) = outcome.results {
+                return Ok(Some(results.into_iter().map(WireResult::into).collect()));
+            }
+            if let Some(page) = &outcome.page {
+                let line = format!("{app}: {page}");
+                search
+                    .pages
+                    .retain(|seen| !seen.starts_with(&format!("{app}:")));
+                search.pages.push(line);
+            }
+            if let Some(reason) = outcome.refresh_error {
+                if reason.starts_with(NOT_GRANTED_PREFIX) {
+                    search.ungranted.insert(app);
+                }
+                keep_refresh_error(&mut search.refresh_error, &format!("{app}: {reason}"));
+            }
+        }
+        Ok(None)
+    }
+
+    fn payload(&self, requests: &[&Request], scope: &Scope) -> String {
+        let wire: Vec<WireRequest> = requests.iter().map(|&request| request.into()).collect();
+        json!({
+            "requests": wire,
+            "resource": scope.resource,
+            "scope": scope.name,
+            "nestedApp": scope.nested_app_json(),
+            "marginMs": self.config.refresh_margin.as_millis() as u64,
+            "concurrency": DEFAULT_CONCURRENCY,
+            "maxBytes": MAX_DOWNLOAD_BYTES,
+            "forceRefresh": self.force_refresh.load(Ordering::SeqCst) > 0,
+            "tenant": self.tenant(),
+        })
+        .to_string()
+    }
+
+    /// Runs one CDP method in the app tab, opening the tab when needed.
+    pub(crate) async fn cdp_in(
+        &self,
+        app: App,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<Value>> {
+        let mut slot = self.tabs[&app].lock().await;
+        if slot.is_none() {
+            let Some((control, _)) = self.transport.open(app, false).await? else {
+                return Ok(None);
+            };
+            *slot = Some(control);
+        }
+        let control = slot.as_ref().expect("connection set above");
+        let outcome = control.call(method, params).await;
+        if outcome.is_err() {
+            *slot = None;
+        }
+        outcome.map(Some)
+    }
+
+    /// Whether [`Session::persist_msal_key`] can run on this transport.
+    pub fn can_persist_msal_key(&self) -> bool {
+        self.transport.supports_cookie_storage()
+    }
+
+    /// Gives MSAL's session-cookie cache key an expiry so the next start can still read the token
+    /// cache. Works over CDP for WebView2 and a managed Chrome session, and over BiDi for Firefox
+    /// through the `storage` module.
+    pub async fn persist_msal_key(&self) -> Result<bool> {
+        if !self.can_persist_msal_key() {
+            return Ok(false);
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let Some(cookies) = self
+            .cdp_in(App::Teams, "Storage.getCookies", json!({}))
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Some(params) = crate::msal_key::persisted_key_cookies(&cookies, now_secs) else {
+            return Ok(false);
+        };
+        let Some(_) = self
+            .cdp_in(App::Teams, "Storage.setCookies", params)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(true)
+    }
+
+    pub(crate) async fn evaluate_in(&self, app: App, expression: &str) -> Result<Option<Value>> {
+        self.evaluate_in_allowing(app, expression, Duration::ZERO)
+            .await
+    }
+
+    pub(crate) async fn evaluate_in_allowing(
+        &self,
+        app: App,
+        expression: &str,
+        extra: Duration,
+    ) -> Result<Option<Value>> {
+        let mut slot = self.tabs[&app].lock().await;
+        if slot.is_none() {
+            let Some((control, _)) = self.transport.open(app, false).await? else {
+                return Ok(None);
+            };
+            *slot = Some(control);
+        }
+        let control = slot.as_ref().expect("connection set above");
+        let outcome = control
+            .evaluate_within(expression, self.config.evaluate_timeout + extra)
+            .await;
+        if outcome.is_err() {
+            *slot = None;
+        }
+        outcome.map(Some)
+    }
+
+    async fn drop_connection(&self, app: App) {
+        *self.tabs[&app].lock().await = None;
+    }
+
+    async fn drop_all(&self) {
+        for app in self.config.apps.iter().copied() {
+            self.drop_connection(app).await;
+        }
+    }
+
+    async fn reload_all(&self) {
+        for app in self.config.apps.iter().copied() {
+            let _ = self.transport.wake(app).await;
+        }
+    }
+}
+
+/// Which way an attempt went out: from Rust or through the app page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Path {
+    Native,
+    Page,
+}
+
+/// One batch's share of the session-wide forced token refresh for its 401 retry; given back on
+/// every exit, drop included. A count, so one batch ending does not lift another batch's refresh.
+struct ForcedRefresh<'a> {
+    flag: &'a AtomicUsize,
+    armed: bool,
+}
+
+impl<'a> ForcedRefresh<'a> {
+    fn new(flag: &'a AtomicUsize) -> Self {
+        ForcedRefresh { flag, armed: false }
+    }
+
+    fn arm(&mut self) {
+        if !self.armed {
+            self.flag.fetch_add(1, Ordering::SeqCst);
+            self.armed = true;
+        }
+    }
+
+    fn release(&mut self) {
+        if self.armed {
+            self.flag.fetch_sub(1, Ordering::SeqCst);
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for ForcedRefresh<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+pub struct TabHold {
+    transport: Arc<dyn Transport>,
+    app: App,
+}
+
+impl Drop for TabHold {
+    fn drop(&mut self) {
+        self.transport.hold(self.app, false);
+    }
+}
+
+fn refused_untrusted_host() -> ApiResponse {
+    ApiResponse {
+        status: 0,
+        body: Value::String("refused: credentials only go to Microsoft hosts over https".into()),
+        retry_after: None,
+    }
+}
+
+fn native_http(config: &SessionConfig) -> Option<Arc<NativeHttp>> {
+    config
+        .native_http
+        .then(|| NativeHttp::new(config.evaluate_timeout, MAX_DOWNLOAD_BYTES))
+        .flatten()
+        .map(Arc::new)
+}
+
+/// The first error, unless a later one is a refusal: that decides what the app does next.
+fn keep_refresh_error(kept: &mut Option<String>, line: &str) {
+    if kept.is_none() || crate::error::is_refusal(line) {
+        *kept = Some(line.to_owned());
+    }
+}
+
+pub(crate) fn retry_wait(header: Option<&str>, default: Duration) -> Duration {
+    header
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use super::*;
+    use crate::test_tab::{ScriptedTab, page_result};
+    use crate::transport::{BoxFuture, Diagnosis, OpenedTab};
+
+    #[derive(Default)]
+    struct HoldRecorder {
+        holds: StdMutex<Vec<(App, bool)>>,
+    }
+
+    impl Transport for HoldRecorder {
+        fn check(&self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn open(&self, _app: App, _with_events: bool) -> BoxFuture<'_, Result<Option<OpenedTab>>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn wake(&self, _app: App) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn diagnose(&self) -> BoxFuture<'_, Result<Diagnosis>> {
+            Box::pin(async { Ok(Diagnosis::default()) })
+        }
+
+        fn hold(&self, app: App, held: bool) {
+            self.holds.lock().unwrap().push((app, held));
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_never_leave_for_a_foreign_host() {
+        let session =
+            Session::with_transport(Arc::new(HoldRecorder::default()), SessionConfig::default())
+                .await
+                .unwrap();
+        let answers = session
+            .batch(
+                &[Request::binary_get(
+                    "https://evil.com\\.asyncgw.teams.microsoft.com/x",
+                )],
+                &Scope::graph("x"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answers[0].status, 0);
+    }
+
+    #[tokio::test]
+    async fn tab_hold_releases_the_tab_when_dropped() {
+        let recorder = Arc::new(HoldRecorder::default());
+        let session = Session::with_transport(recorder.clone(), SessionConfig::default())
+            .await
+            .unwrap();
+        let hold = session.hold_tab(App::Teams);
+        assert_eq!(*recorder.holds.lock().unwrap(), vec![(App::Teams, true)]);
+        drop(hold);
+        assert_eq!(
+            *recorder.holds.lock().unwrap(),
+            vec![(App::Teams, true), (App::Teams, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tenant_session_asks_the_page_for_that_tenant_only() {
+        let home =
+            Session::with_transport(Arc::new(HoldRecorder::default()), SessionConfig::default())
+                .await
+                .unwrap();
+        let guest = home.in_tenant("AAAA-Guest");
+        let request = Request::get("https://graph.microsoft.com/v1.0/me");
+        let tenant_of = |session: &Session| {
+            let payload: Value =
+                serde_json::from_str(&session.payload(&[&request], &Scope::graph("User.Read")))
+                    .unwrap();
+            payload["tenant"].clone()
+        };
+        assert_eq!(tenant_of(&home), Value::Null);
+        assert_eq!(tenant_of(&guest), json!("aaaa-guest"));
+        assert_eq!(home.tenant(), None);
+    }
+
+    fn forced_in(expression: &str) -> bool {
+        expression.contains("\"forceRefresh\":true")
+    }
+
+    #[test]
+    fn one_batch_ending_keeps_the_forced_refresh_another_batch_still_needs() {
+        let flag = std::sync::atomic::AtomicUsize::new(0);
+        let mut first = ForcedRefresh::new(&flag);
+        let mut second = ForcedRefresh::new(&flag);
+        first.arm();
+        first.arm();
+        second.arm();
+        first.release();
+        assert_eq!(flag.load(Ordering::SeqCst), 1);
+        drop(first);
+        drop(second);
+        assert_eq!(flag.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_unauthorized_retry_does_not_force_later_refreshes() {
+        let tab = ScriptedTab::answering(vec![page_result(401, None)]);
+        let config = SessionConfig {
+            unauthorized_reload_wait: Duration::from_secs(30),
+            ..SessionConfig::default()
+        };
+        let session = Session::with_transport(tab.clone(), config).await.unwrap();
+        let request = Request::get("https://graph.microsoft.com/v1.0/me");
+        let scope = Scope::graph("User.Read");
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(100),
+            session.batch(std::slice::from_ref(&request), &scope),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the 401 path waits for the reload");
+        tab.push(page_result(200, None));
+        session
+            .batch(std::slice::from_ref(&request), &scope)
+            .await
+            .unwrap();
+        let expressions = tab.expressions();
+        assert_eq!(expressions.len(), 2);
+        assert!(!forced_in(&expressions[1]), "the next request still forces");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_traced_batch_records_each_attempt_and_every_wait() {
+        let tab = ScriptedTab::answering(vec![
+            page_result(401, None),
+            page_result(429, Some("3")),
+            page_result(201, None),
+        ]);
+        let session = Session::with_transport(tab.clone(), SessionConfig::default())
+            .await
+            .unwrap();
+        let (trace, lines) = crate::trace::collecting("POST epconv");
+        let answers = session
+            .batch_traced(
+                &[Request::get("https://graph.microsoft.com/v1.0/me")],
+                &Scope::graph("User.Read"),
+                &trace,
+            )
+            .await
+            .unwrap();
+        assert_eq!(answers[0].status, 201);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                "POST epconv attempt 1 HTTP 401 in 0 ms, token and request in page",
+                "POST epconv 401: reload + 5 s",
+                "POST epconv retry wait 2 s",
+                "POST epconv attempt 2 HTTP 429 in 0 ms, token and request in page",
+                "POST epconv 429: wait 3 s",
+                "POST epconv attempt 3 HTTP 201 in 0 ms, token and request in page",
+            ]
+        );
+        let expressions = tab.expressions();
+        assert!(forced_in(&expressions[1]));
+        assert!(!forced_in(&expressions[2]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_traced_batch_waiting_for_a_token_says_it_reloads() {
+        let tab = ScriptedTab::answering(vec![json!({})]);
+        let session = Session::with_transport(tab.clone(), SessionConfig::default())
+            .await
+            .unwrap();
+        let (trace, lines) = crate::trace::collecting("POST epconv");
+        let request = [Request::get("https://graph.microsoft.com/v1.0/me")];
+        let scope = Scope::graph("User.Read");
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(4500),
+            session.batch_traced(&request, &scope, &trace),
+        )
+        .await;
+        assert!(dropped.is_err(), "the token never shows up");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                "POST epconv attempt 1 pending 2000 ms, reloading pages for a token",
+                "POST epconv attempt 1 pending 4000 ms, reloading pages for a token",
+                "POST epconv attempt 1 cancelled after 4500 ms, reloading pages for a token",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_traced_batch_says_how_long_it_waited() {
+        let tab = ScriptedTab::answering(Vec::new());
+        let session = Session::with_transport(tab.clone(), SessionConfig::default())
+            .await
+            .unwrap();
+        let (trace, lines) = crate::trace::collecting("POST epconv");
+        let request = [Request::get("https://graph.microsoft.com/v1.0/me")];
+        let scope = Scope::graph("User.Read");
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(4500),
+            session.batch_traced(&request, &scope, &trace),
+        )
+        .await;
+        assert!(dropped.is_err(), "the page never answers");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![
+                "POST epconv attempt 1 pending 2000 ms, in page",
+                "POST epconv attempt 1 pending 4000 ms, in page",
+                "POST epconv attempt 1 cancelled after 4500 ms, in page",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refusal_replaces_an_earlier_refresh_error_and_nothing_else_does() {
+        let mut kept = None;
+        keep_refresh_error(&mut kept, "teams: HTTP 0");
+        keep_refresh_error(&mut kept, "outlook: timeout");
+        assert_eq!(kept.as_deref(), Some("teams: HTTP 0"));
+        keep_refresh_error(&mut kept, "outlook: invalid_grant: AADSTS50076");
+        keep_refresh_error(&mut kept, "teams: HTTP 0");
+        assert_eq!(kept.as_deref(), Some("outlook: invalid_grant: AADSTS50076"));
+    }
+
+    #[test]
+    fn retry_after_seconds_parse() {
+        let default = Duration::from_secs(2);
+        assert_eq!(retry_wait(Some("7"), default), Duration::from_secs(7));
+        assert_eq!(
+            retry_wait(Some(" 1.5 "), default),
+            Duration::from_millis(1500)
+        );
+    }
+
+    #[test]
+    fn retry_after_falls_back() {
+        let default = Duration::from_secs(2);
+        assert_eq!(retry_wait(None, default), default);
+        assert_eq!(
+            retry_wait(Some("Wed, 21 Oct 2026 07:28:00 GMT"), default),
+            default
+        );
+        assert_eq!(retry_wait(Some("-3"), default), default);
+        assert_eq!(retry_wait(Some("1e20"), default), default);
+    }
+}

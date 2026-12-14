@@ -1,0 +1,497 @@
+use serde::{Deserialize, Serialize};
+
+use crate::draft::{Draft, Mark};
+use crate::markdown::escape_html;
+
+pub const TABLE_MARK: char = '\u{FFFB}';
+pub const PICKER_COLUMNS: usize = 7;
+pub const PICKER_ROWS: usize = 5;
+const EMPTY_CELL: &str = "&nbsp;";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cell {
+    pub row: usize,
+    pub column: usize,
+}
+
+impl Cell {
+    pub fn new(row: usize, column: usize) -> Cell {
+        Cell { row, column }
+    }
+}
+
+/// A composer table: text cells with inline formats, every row as wide as the first.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Table {
+    pub rows: Vec<Vec<String>>,
+    /// Each cell's formats, offsets into its text; empty while no cell has any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<Vec<Vec<Mark>>>,
+    /// How many rows at the top are header rows: pasted `<thead>`/`<th>` or a markdown table's
+    /// header. CKEditor's `headingRows`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    header_rows: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableEdit {
+    InsertRowAbove,
+    InsertRowBelow,
+    InsertColumnLeft,
+    InsertColumnRight,
+    DeleteRow,
+    DeleteColumn,
+    DeleteTable,
+}
+
+impl TableEdit {
+    pub const INSERTS: [TableEdit; 4] = [
+        TableEdit::InsertRowAbove,
+        TableEdit::InsertRowBelow,
+        TableEdit::InsertColumnLeft,
+        TableEdit::InsertColumnRight,
+    ];
+    pub const DELETES: [TableEdit; 3] = [
+        TableEdit::DeleteRow,
+        TableEdit::DeleteColumn,
+        TableEdit::DeleteTable,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TableEdit::InsertRowAbove => "Insert row above",
+            TableEdit::InsertRowBelow => "Insert row below",
+            TableEdit::InsertColumnLeft => "Insert column to the left",
+            TableEdit::InsertColumnRight => "Insert column to the right",
+            TableEdit::DeleteRow => "Delete row",
+            TableEdit::DeleteColumn => "Delete column",
+            TableEdit::DeleteTable => "Delete table",
+        }
+    }
+}
+
+impl Table {
+    pub fn new(rows: usize, columns: usize) -> Table {
+        Table {
+            rows: vec![vec![String::new(); columns.max(1)]; rows.max(1)],
+            marks: Vec::new(),
+            header_rows: 0,
+        }
+    }
+
+    /// `from_rows` with each cell's formats.
+    pub fn from_rich_rows(rows: Vec<Vec<(String, Vec<Mark>)>>) -> Table {
+        let (texts, marks): (Vec<Vec<String>>, Vec<Vec<Vec<Mark>>>) = rows
+            .into_iter()
+            .filter(|row| !row.is_empty())
+            .map(|row| row.into_iter().unzip())
+            .unzip();
+        let mut table = Table::from_rows(texts);
+        if table.rows.len() == marks.len() {
+            for (row, cells) in marks.into_iter().enumerate() {
+                for (column, cell_marks) in cells.into_iter().enumerate() {
+                    let cell = Cell::new(row, column);
+                    let text = table.cell(cell).unwrap_or_default().to_owned();
+                    table.set_cell_draft(cell, &Draft::inline(&text, &cell_marks));
+                }
+            }
+        }
+        table
+    }
+
+    /// Short rows are filled up to the widest one.
+    pub fn from_rows(mut rows: Vec<Vec<String>>) -> Table {
+        rows.retain(|row| !row.is_empty());
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(1);
+        for row in &mut rows {
+            row.resize(columns, String::new());
+        }
+        if rows.is_empty() {
+            return Table::new(1, 1);
+        }
+        Table {
+            rows,
+            marks: Vec::new(),
+            header_rows: 0,
+        }
+    }
+
+    pub fn with_header_rows(mut self, header_rows: usize) -> Table {
+        self.header_rows = header_rows.min(self.rows.len());
+        self
+    }
+
+    pub fn has_header(&self) -> bool {
+        self.header_rows > 0
+    }
+
+    pub fn header_rows(&self) -> usize {
+        self.header_rows
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn column_count(&self) -> usize {
+        self.rows.first().map_or(0, Vec::len)
+    }
+
+    pub fn cell(&self, cell: Cell) -> Option<&str> {
+        self.rows
+            .get(cell.row)?
+            .get(cell.column)
+            .map(String::as_str)
+    }
+
+    pub fn cell_marks(&self, cell: Cell) -> &[Mark] {
+        self.marks
+            .get(cell.row)
+            .and_then(|row| row.get(cell.column))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The cell as an inline draft, to format or edit it like composer text.
+    pub fn cell_draft(&self, cell: Cell) -> Draft {
+        Draft::inline(self.cell(cell).unwrap_or_default(), self.cell_marks(cell))
+    }
+
+    /// New text for a cell; its formats follow the edit.
+    pub fn set_cell(&mut self, cell: Cell, text: &str) {
+        let mut draft = self.cell_draft(cell);
+        draft.apply_inline_edit(text, text.len(), None);
+        self.set_cell_draft(cell, &draft);
+    }
+
+    pub fn set_cell_draft(&mut self, cell: Cell, draft: &Draft) {
+        let Some(slot) = self
+            .rows
+            .get_mut(cell.row)
+            .and_then(|row| row.get_mut(cell.column))
+        else {
+            return;
+        };
+        *slot = draft.text().to_owned();
+        if draft.marks().is_empty() && self.marks.is_empty() {
+            return;
+        }
+        self.shape_marks();
+        self.marks[cell.row][cell.column] = draft.marks().to_vec();
+        self.tidy_marks();
+    }
+
+    fn shape_marks(&mut self) {
+        let columns = self.column_count();
+        self.marks.resize_with(self.rows.len(), Vec::new);
+        for row in &mut self.marks {
+            row.resize_with(columns, Vec::new);
+        }
+    }
+
+    /// No formats left: back to no marks at all, so equal tables compare equal.
+    fn tidy_marks(&mut self) {
+        if self.marks.iter().flatten().all(Vec::is_empty) {
+            self.marks.clear();
+        }
+    }
+
+    /// A row inserted among the header rows is a header row too, as in CKEditor.
+    fn insert_row(&mut self, at: usize) {
+        if at < self.header_rows {
+            self.header_rows += 1;
+        }
+        self.rows
+            .insert(at, vec![String::new(); self.column_count()]);
+        if !self.marks.is_empty() {
+            let columns = self.column_count();
+            self.marks.insert(at, vec![Vec::new(); columns]);
+        }
+    }
+
+    fn insert_column(&mut self, at: usize) {
+        for row in &mut self.rows {
+            row.insert(at, String::new());
+        }
+        for row in &mut self.marks {
+            row.insert(at, Vec::new());
+        }
+    }
+
+    pub fn last_cell(&self) -> Cell {
+        Cell::new(self.row_count() - 1, self.column_count() - 1)
+    }
+
+    /// Tab: the next cell, and past the last one a new row (`true`) like Teams.
+    pub fn next_cell(&mut self, cell: Cell) -> (Cell, bool) {
+        if cell.column + 1 < self.column_count() {
+            return (Cell::new(cell.row, cell.column + 1), false);
+        }
+        if cell.row + 1 < self.row_count() {
+            return (Cell::new(cell.row + 1, 0), false);
+        }
+        self.insert_row(self.row_count());
+        (Cell::new(cell.row + 1, 0), true)
+    }
+
+    /// Shift+Tab: the previous cell; the first cell stays.
+    pub fn previous_cell(&self, cell: Cell) -> Cell {
+        match (cell.row, cell.column) {
+            (_, column) if column > 0 => Cell::new(cell.row, column - 1),
+            (0, _) => cell,
+            (row, _) => Cell::new(row - 1, self.column_count() - 1),
+        }
+    }
+
+    /// The cell to focus afterwards; `None` when the table is gone.
+    pub fn apply(&mut self, edit: TableEdit, cell: Cell) -> Option<Cell> {
+        let columns = self.column_count();
+        let target = match edit {
+            TableEdit::InsertRowAbove => {
+                self.insert_row(cell.row);
+                Some(Cell::new(cell.row, cell.column))
+            }
+            TableEdit::InsertRowBelow => {
+                self.insert_row(cell.row + 1);
+                Some(Cell::new(cell.row + 1, cell.column))
+            }
+            TableEdit::InsertColumnLeft => {
+                self.insert_column(cell.column);
+                Some(Cell::new(cell.row, cell.column))
+            }
+            TableEdit::InsertColumnRight => {
+                self.insert_column(cell.column + 1);
+                Some(Cell::new(cell.row, cell.column + 1))
+            }
+            TableEdit::DeleteRow if self.row_count() > 1 => {
+                if cell.row < self.header_rows {
+                    self.header_rows -= 1;
+                }
+                self.rows.remove(cell.row);
+                if cell.row < self.marks.len() {
+                    self.marks.remove(cell.row);
+                }
+                Some(Cell::new(cell.row.min(self.row_count() - 1), cell.column))
+            }
+            TableEdit::DeleteColumn if columns > 1 => {
+                for row in &mut self.rows {
+                    row.remove(cell.column);
+                }
+                for row in &mut self.marks {
+                    if cell.column < row.len() {
+                        row.remove(cell.column);
+                    }
+                }
+                Some(Cell::new(
+                    cell.row,
+                    cell.column.min(self.column_count() - 1),
+                ))
+            }
+            TableEdit::DeleteRow | TableEdit::DeleteColumn | TableEdit::DeleteTable => None,
+        };
+        self.tidy_marks();
+        target
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.rows
+            .iter()
+            .flatten()
+            .all(|cell| cell.trim().is_empty())
+    }
+
+    /// Rows on lines, cells split by tabs: what a spreadsheet pastes.
+    pub fn plain_text(&self) -> String {
+        self.rows
+            .iter()
+            .map(|row| row.join("\t").replace('\n', " "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The table Teams sends: CKEditor's `figure.table`, `copy-paste-table` on the table, a one
+    /// line cell without `<p>`, every line of a longer cell in its own `<p>`, empty `&nbsp;`.
+    /// A header row goes in `<thead>` with `<th>` cells, as Teams sends a pasted one.
+    pub fn to_html(&self) -> String {
+        let mut html = String::from("<figure class=\"table\"><table class=\"copy-paste-table\">");
+        html.push_str(if self.has_header() {
+            "<thead>"
+        } else {
+            "<tbody>"
+        });
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let head = row_index < self.header_rows;
+            html.push_str("<tr>");
+            for (column, text) in row.iter().enumerate() {
+                html.push_str(if head { "<th>" } else { "<td>" });
+                let marks = self.cell_marks(Cell::new(row_index, column));
+                if text.trim().is_empty() {
+                    html.push_str(EMPTY_CELL);
+                } else if marks.is_empty() && !text.contains('\n') {
+                    html.push_str(&escape_html(text));
+                } else {
+                    let lines = Draft::inline(text, marks).inline_lines_html();
+                    if let [line] = lines.as_slice() {
+                        html.push_str(line);
+                    } else {
+                        for line in lines {
+                            html.push_str("<p>");
+                            html.push_str(if line.trim().is_empty() {
+                                EMPTY_CELL
+                            } else {
+                                &line
+                            });
+                            html.push_str("</p>");
+                        }
+                    }
+                }
+                html.push_str(if head { "</th>" } else { "</td>" });
+            }
+            html.push_str("</tr>");
+            if head && row_index + 1 == self.header_rows {
+                html.push_str("</thead>");
+                if row_index + 1 < self.rows.len() {
+                    html.push_str("<tbody>");
+                }
+            }
+        }
+        if !self.has_header() || self.header_rows < self.rows.len() {
+            html.push_str("</tbody>");
+        }
+        html.push_str("</table></figure>");
+        html
+    }
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn split_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut characters = inner.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' if characters.peek() == Some(&'|') => {
+                current.push('|');
+                characters.next();
+            }
+            '|' => cells.push(std::mem::take(&mut current).trim().to_owned()),
+            other => current.push(other),
+        }
+    }
+    cells.push(current.trim().to_owned());
+    Some(cells)
+}
+
+fn is_delimiter_row(line: &str) -> bool {
+    split_row(line).is_some_and(|cells| {
+        cells.iter().all(|cell| {
+            let dashes = cell.trim_start_matches(':').trim_end_matches(':');
+            !dashes.is_empty() && dashes.chars().all(|character| character == '-')
+        })
+    })
+}
+
+/// A GitHub markdown table at the start of `lines`: header, delimiter row, body rows.
+/// Returns the raw cell sources and how many lines it spans.
+pub(crate) fn markdown_table(lines: &[&str]) -> Option<(Vec<Vec<String>>, usize)> {
+    let header = split_row(lines.first()?)?;
+    if !lines.get(1).is_some_and(|line| is_delimiter_row(line)) {
+        return None;
+    }
+    let delimiter_columns = split_row(lines[1])?.len();
+    if delimiter_columns != header.len() {
+        return None;
+    }
+    let mut rows = vec![header];
+    let mut consumed = 2;
+    for line in &lines[2..] {
+        match split_row(line) {
+            Some(cells) if !line.trim().is_empty() => rows.push(cells),
+            _ => break,
+        }
+        consumed += 1;
+    }
+    Some((rows, consumed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_walks_the_cells_and_adds_a_row_after_the_last() {
+        let mut table = Table::new(2, 2);
+        assert_eq!(table.next_cell(Cell::new(0, 0)), (Cell::new(0, 1), false));
+        assert_eq!(table.next_cell(Cell::new(0, 1)), (Cell::new(1, 0), false));
+        assert_eq!(table.next_cell(Cell::new(1, 1)), (Cell::new(2, 0), true));
+        assert_eq!(table.row_count(), 3);
+        assert_eq!(table.column_count(), 2);
+    }
+
+    #[test]
+    fn shift_tab_walks_back_and_stops_at_the_first_cell() {
+        let table = Table::new(2, 3);
+        assert_eq!(table.previous_cell(Cell::new(1, 0)), Cell::new(0, 2));
+        assert_eq!(table.previous_cell(Cell::new(0, 1)), Cell::new(0, 0));
+        assert_eq!(table.previous_cell(Cell::new(0, 0)), Cell::new(0, 0));
+    }
+
+    #[test]
+    fn rows_and_columns_insert_and_delete_around_the_cell() {
+        let mut table = Table::from_rows(vec![
+            vec!["a".into(), "b".into()],
+            vec!["c".into(), "d".into()],
+        ]);
+        assert_eq!(
+            table.apply(TableEdit::InsertRowAbove, Cell::new(1, 1)),
+            Some(Cell::new(1, 1))
+        );
+        assert_eq!(table.rows[1], ["", ""]);
+        assert_eq!(
+            table.apply(TableEdit::InsertColumnRight, Cell::new(0, 0)),
+            Some(Cell::new(0, 1))
+        );
+        assert_eq!(table.rows[0], ["a", "", "b"]);
+        table.apply(TableEdit::DeleteColumn, Cell::new(0, 1));
+        table.apply(TableEdit::DeleteRow, Cell::new(1, 0));
+        assert_eq!(table.rows, [["a", "b"], ["c", "d"]]);
+        assert_eq!(table.apply(TableEdit::DeleteTable, Cell::new(0, 0)), None);
+    }
+
+    #[test]
+    fn deleting_the_last_row_or_column_deletes_the_table() {
+        let mut table = Table::new(1, 2);
+        assert_eq!(table.apply(TableEdit::DeleteRow, Cell::new(0, 0)), None);
+        let mut table = Table::new(2, 1);
+        assert_eq!(table.apply(TableEdit::DeleteColumn, Cell::new(0, 0)), None);
+    }
+
+    #[test]
+    fn html_is_the_copy_paste_table_teams_sends() {
+        let table = Table::from_rows(vec![vec!["a<b".into(), String::new()], vec!["x\ny".into()]]);
+        assert_eq!(
+            table.to_html(),
+            "<figure class=\"table\"><table class=\"copy-paste-table\"><tbody>\
+             <tr><td>a&lt;b</td><td>&nbsp;</td></tr>\
+             <tr><td><p>x</p><p>y</p></td><td>&nbsp;</td></tr></tbody></table></figure>"
+        );
+    }
+
+    #[test]
+    fn markdown_tables_need_a_delimiter_row() {
+        let lines = ["| A | B |", "|---|:-:|", "| 1 | 2 \\| 3 |", "", "after"];
+        let (rows, consumed) = markdown_table(&lines).unwrap();
+        assert_eq!(consumed, 3);
+        assert_eq!(rows, [["A", "B"], ["1", "2 | 3"]]);
+        assert!(markdown_table(&["a | b", "c | d"]).is_none());
+        assert!(markdown_table(&["| a | b |", "|---|"]).is_none());
+    }
+}

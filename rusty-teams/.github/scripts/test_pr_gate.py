@@ -1,0 +1,233 @@
+import unittest
+from pathlib import Path
+
+import pr_gate
+from pr_gate import LABEL_ACCEPTED, LABEL_NO_VISUAL, ChangedFile, PullRequest, check, linked_issue_numbers, parse_sections
+
+GOOD_BODY = """## Summary
+
+A sent image no longer blinks after sending.
+
+## Problem
+
+<!-- template hint -->
+After sending an image the bubble shows empty for 200 ms and then the image again.
+Expected: the image stays visible the whole time.
+
+## AI model
+
+Claude Code, Opus 5.5
+
+## Tests
+
+Ran: `cargo test -p app image_cache`.
+Tested: 0.6.1 on Linux.
+Not run: Windows.
+
+## Review
+
+- `/code-review medium`: 1 finding, fixed
+- fresh agent session: no findings
+"""
+
+BACKEND_FILE = ChangedFile("crates/chatsvc/src/window.rs", 20, 5)
+UI_FILE = ChangedFile("crates/app/src/views/conversation.rs", 10, 2)
+
+
+def make(title="fix(chat): a sent image no longer blinks", body=GOOD_BODY, files=None, labels=None, issue_labels=None):
+    return PullRequest(title, body, labels or [], files if files is not None else [BACKEND_FILE], issue_labels or {})
+
+
+def missing_keys(pull_request):
+    return [item.split("**")[1] for item in check(pull_request)]
+
+
+class SectionTests(unittest.TestCase):
+    def test_comments_do_not_count_as_content(self):
+        sections = parse_sections("## Summary\n<!-- what and why -->\n## AI model\nNone")
+        self.assertEqual(sections["summary"], "")
+        self.assertEqual(sections["ai model"], "None")
+
+    def test_test_plan_counts_as_tests(self):
+        self.assertEqual(check(make(body=GOOD_BODY.replace("## Tests", "## Test plan"))), [])
+
+    def test_issue_reference_only_with_closing_keyword(self):
+        self.assertEqual(linked_issue_numbers("Closes #12, fixes #3, see #99"), [3, 12])
+        self.assertEqual(linked_issue_numbers("<!-- Closes #123 -->"), [])
+        self.assertEqual(linked_issue_numbers("Fixes: https://github.com/danieldaeschle/rusty-teams/issues/42"), [42])
+
+
+class GateTests(unittest.TestCase):
+    def test_good_pr_passes(self):
+        self.assertEqual(check(make()), [])
+
+    def test_bad_title(self):
+        self.assertIn("Title", missing_keys(make(title="Bound audio capture lifetime")))
+
+    def test_untouched_template_fails_every_section(self):
+        template = "## Summary\n<!-- x -->\n## AI model\n<!-- x -->\n## Review\n<!-- x -->"
+        keys = missing_keys(make(body=template))
+        for name in ("Summary", "AI model", "Tests", "Review", "Problem"):
+            self.assertIn(name, keys)
+
+    def test_issue_link_replaces_problem(self):
+        body = GOOD_BODY.replace("## Problem", "Closes #5\n\n## Notes")
+        self.assertEqual(check(make(body=body)), [])
+
+    def test_feature_needs_accepted_issue(self):
+        title = "feat(chat): pin a message"
+        self.assertIn("Issue first", missing_keys(make(title=title)))
+        body = GOOD_BODY + "\nCloses #7\n"
+        self.assertIn("Issue first", missing_keys(make(title=title, body=body, issue_labels={7: ["enhancement"]})))
+        self.assertEqual(check(make(title=title, body=body, issue_labels={7: [LABEL_ACCEPTED]})), [])
+
+    def test_large_fix_needs_no_issue(self):
+        large = [ChangedFile("crates/chatsvc/src/window.rs", 3500, 1000)]
+        self.assertEqual(check(make(files=large)), [])
+
+    def test_ui_change_needs_screenshot(self):
+        self.assertIn("Screenshot", missing_keys(make(files=[UI_FILE])))
+        with_image = GOOD_BODY + "\n## Screenshot\n\n![chat](https://github.com/user-attachments/assets/abc)\n"
+        self.assertEqual(check(make(body=with_image, files=[UI_FILE])), [])
+
+    def test_ui_change_without_visible_change(self):
+        ticked = GOOD_BODY + "\n## Screenshot\n\n- [x] No visible change: only the cache key moved\n"
+        self.assertEqual(check(make(body=ticked, files=[UI_FILE])), [])
+        self.assertEqual(check(make(files=[UI_FILE], labels=[LABEL_NO_VISUAL])), [])
+
+    def test_tests_need_app_version_and_os(self):
+        body = GOOD_BODY.replace("Tested: 0.6.1 on Linux.\n", "")
+        self.assertIn("Tests", missing_keys(make(body=body)))
+        self.assertEqual(check(make(body=GOOD_BODY.replace("0.6.1", "0.6.1-joe.11"))), [])
+        self.assertEqual(check(make(body=GOOD_BODY.replace("0.6.1 on Linux", "nightly on macOS"))), [])
+        self.assertIn("Tests", missing_keys(make(body=GOOD_BODY.replace("Tested: 0.6.1 on Linux.", "Not run: Windows."))))
+
+    def test_docs_and_ci_skip_the_tested_line(self):
+        body = GOOD_BODY.replace("Tested: 0.6.1 on Linux.\n", "")
+        for path in ("docs/macos-smoke.md", ".github/scripts/pr_gate.py", "CONTRIBUTING.md"):
+            self.assertEqual(check(make(body=body, files=[ChangedFile(path, 1, 1)])), [], path)
+
+    def test_prs_opened_before_the_cutoff_skip_the_tested_line(self):
+        body = GOOD_BODY.replace("Tested: 0.6.1 on Linux.\n", "")
+        old = make(body=body)
+        old.created_at = "2026-11-29T12:00:00Z"
+        self.assertEqual(check(old), [])
+        opened = make(body=body)
+        opened.created_at = "2026-11-30T00:00:00Z"
+        self.assertIn("Tests", missing_keys(opened))
+        broken = make(body=body)
+        broken.created_at = "yesterday"
+        self.assertIn("Tests", missing_keys(broken))
+
+    def test_windows_code_needs_windows_note(self):
+        windows_file = ChangedFile("crates/calling/src/device.rs", 5, 1, "@@\n+#[cfg(windows)]\n+fn open() {}")
+        body = GOOD_BODY.replace("Not run: Windows.", "")
+        self.assertIn("Tests", missing_keys(make(body=body, files=[windows_file])))
+        self.assertEqual(check(make(files=[windows_file])), [])
+
+    def test_gpui_window_file_is_not_windows_code(self):
+        body = GOOD_BODY.replace("Not run: Windows.", "")
+        self.assertEqual(check(make(body=body, files=[ChangedFile("crates/chatsvc/src/window.rs", 1, 1)])), [])
+
+    def test_single_review_line_is_not_enough(self):
+        body = GOOD_BODY.replace("- fresh agent session: no findings\n", "")
+        self.assertIn("Review", missing_keys(make(body=body)))
+
+    def test_planning_folder_and_vendor(self):
+        files = [BACKEND_FILE, ChangedFile("openspec/changes/x.md", 10, 0), ChangedFile("vendor/gpui/src/a.rs", 1, 1)]
+        self.assertEqual(missing_keys(make(files=files)), ["Scope", "Scope"])
+
+
+class DocumentationTests(unittest.TestCase):
+    """AGENTS.md and CONTRIBUTING.md repeat the gate's rules; they must name the same values."""
+
+    repository_root = Path(__file__).resolve().parents[2]
+
+    def assert_mentions(self, file_name, *expected):
+        text = (self.repository_root / file_name).read_text()
+        for value in expected:
+            self.assertIn(value, text, f"{file_name} does not mention {value!r}")
+
+    def shared_values(self):
+        return (
+            pr_gate.LABEL_ACCEPTED,
+            pr_gate.LABEL_NO_VISUAL,
+            pr_gate.LABEL_SKIP,
+            *(f"`{folder}/`" for folder in pr_gate.PLANNING_FOLDERS),
+        )
+
+    def test_agents_matches_gate(self):
+        self.assert_mentions(
+            "AGENTS.md",
+            *self.shared_values(),
+            f"at least {pr_gate.MIN_PROBLEM_CHARACTERS} characters",
+            *(f"{directory}/`" for directory in pr_gate.UI_DIRECTORIES),
+            *(f"`## {name}`" for name in pr_gate.REQUIRED_SECTIONS),
+            pr_gate.TESTED_EXAMPLE,
+        )
+
+    def test_contributing_matches_gate(self):
+        self.assert_mentions("CONTRIBUTING.md", *self.shared_values(), pr_gate.TESTED_EXAMPLE)
+
+
+
+class FakeGitHub:
+    def __init__(self, responses=None):
+        self.calls = []
+        self.responses = responses or {}
+
+    def request(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        return self.responses.get(path)
+
+
+class LabelTests(unittest.TestCase):
+    def test_a_failing_gate_replaces_needs_review_with_needs_info(self):
+        github = FakeGitHub()
+        pr_gate.update_labels(github, 5, [pr_gate.LABEL_NEEDS_REVIEW], ready=False)
+        self.assertEqual(
+            github.calls,
+            [
+                ("DELETE", "/issues/5/labels/status%3A%20needs%20review", None),
+                ("POST", "/issues/5/labels", {"labels": [pr_gate.LABEL_NEEDS_INFO]}),
+            ],
+        )
+
+    def test_a_passing_gate_replaces_needs_info_with_needs_review(self):
+        github = FakeGitHub()
+        pr_gate.update_labels(github, 5, [pr_gate.LABEL_NEEDS_INFO], ready=True)
+        self.assertEqual(
+            github.calls,
+            [
+                ("DELETE", "/issues/5/labels/status%3A%20needs%20info", None),
+                ("POST", "/issues/5/labels", {"labels": [pr_gate.LABEL_NEEDS_REVIEW]}),
+            ],
+        )
+
+
+class RerunTests(unittest.TestCase):
+    RUNS_PATH = "/actions/workflows/pr-gate.yml/runs?head_sha=abc&event=pull_request_target&per_page=20"
+    PULL = {"number": 5, "head": {"sha": "abc"}}
+
+    def runs(self, *runs):
+        return FakeGitHub({self.RUNS_PATH: {"workflow_runs": list(runs)}})
+
+    def test_the_latest_failed_run_is_run_again(self):
+        github = self.runs(
+            {"id": 1, "created_at": "2026-11-25T10:04:38Z", "conclusion": "failure"},
+            {"id": 2, "created_at": "2026-11-25T10:05:01Z", "conclusion": "failure"},
+        )
+        pr_gate.rerun_failed_gate(github, self.PULL)
+        self.assertEqual(github.calls[-1], ("POST", "/actions/runs/2/rerun", None))
+
+    def test_a_passing_latest_run_is_left_alone(self):
+        github = self.runs(
+            {"id": 1, "created_at": "2026-11-25T10:04:38Z", "conclusion": "failure"},
+            {"id": 2, "created_at": "2026-11-25T10:05:01Z", "conclusion": "success"},
+        )
+        pr_gate.rerun_failed_gate(github, self.PULL)
+        self.assertEqual(len(github.calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
