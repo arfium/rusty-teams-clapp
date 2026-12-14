@@ -1,0 +1,9 @@
+# The C runtime linked in, on Windows: the depot ships teams.exe and no VCRUNTIME140.dll, and
+# a fresh Windows without the Visual C++ redistributable would refuse to start it. Cargo reads
+# this from the directory it runs in, so the scripts run cargo from the repo root.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Upstream's own minimum (rusty-teams/.cargo/config.toml), which this binary does not inherit.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"

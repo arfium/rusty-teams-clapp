@@ -1,0 +1,21 @@
+{
+  "name": "teams",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Teams as a clapp:cli: rusty-teams' engine behind one command line for agents, no window.",
+  "scripts": {
+    "build": "scripts/build.sh",
+    "test": "cargo test --locked",
+    "check": "node scripts/check-manifest.mjs",
+    "package": "scripts/package.sh",
+    "validate": "scripts/validate.sh",
+    "pack": "scripts/pack.sh",
+    "verify": "scripts/verify.sh"
+  },
+  "type": "module",
+  "license": "MIT",
+  "rusty-teams": {
+    "upstream": "https://github.com/danieldaeschle/rusty-teams",
+    "commit": "b1dacfbd018da437f787c4adb920477d8cbcd744"
+  }
+}

@@ -1,0 +1,17 @@
+.DS_Store
+*.log
+
+# Personal Claude Code settings
+.claude/settings.local.json
+
+# release artifacts (built by npm run pack and the Windows workflow)
+*.clapp
+*.clapp.sha256
+
+# The assembled Clatch depot: clatch.json + bin/ + assets/, built by scripts/package.sh.
+/pkg/
+
+# The one Cargo target.
+/target/
+# Scratch.
+build/

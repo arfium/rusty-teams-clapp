@@ -1,0 +1,100 @@
+{
+  "manifestVersion": 1,
+  "type": "cli",
+  "id": "com.arfium.teams",
+  "name": "Teams",
+  "description": "Catch up on, search and answer your Teams chats and channels, with help.",
+  "about": "Your Teams chats and channels, with help. Your agent can catch you up on what is new, find old messages, answer in chats and threads, react, share and fetch files, see who is around, and plan meetings in your Outlook calendar. Reading and sending are separate permissions. Sign in once with your work account in your browser; Chrome, Edge or another Chromium browser is needed. Your sign-in stays on your computer. Built from the open-source rusty-teams; not made by its authors.",
+  "tags": [
+    "communication",
+    "chat",
+    "productivity"
+  ],
+  "version": "0.1.0",
+  "icon": "assets/icon.png",
+  "connector": {
+    "cli": "teams",
+    "cliBin": "bin/teams",
+    "login": "auth login",
+    "loginCheck": "auth status",
+    "logout": "auth logout",
+    "commands": [
+      {
+        "name": "auth",
+        "about": "sign in through the browser, check the sign-in, sign out, stop the background browser"
+      },
+      {
+        "name": "chats",
+        "about": "list chats, show one chat with its members and link, the chat folders"
+      },
+      {
+        "name": "channels",
+        "about": "list teams and channels, show a channel, team and channel members, team tags"
+      },
+      {
+        "name": "read",
+        "about": "messages of a chat or channel, a thread, one message, what is new everywhere, the activity feed, pinned, saved, calls, scheduled"
+      },
+      {
+        "name": "search",
+        "about": "search cached messages and conversation titles, and Teams' server search over all history"
+      },
+      {
+        "name": "people",
+        "about": "find people, a person's profile, people's presence"
+      },
+      {
+        "name": "files",
+        "about": "files shared in a conversation, download, message images, a channel's Files library (list, upload, new folder), cloud files"
+      },
+      {
+        "name": "send",
+        "about": "the only group that sends messages: message, reply, thread reply, channel post, 1:1 message, forward, schedule, typing"
+      },
+      {
+        "name": "edit",
+        "about": "edit, delete or restore your own message"
+      },
+      {
+        "name": "react",
+        "about": "add or remove an emoji reaction"
+      },
+      {
+        "name": "mark",
+        "about": "read and unread, mute, hide, pin, save, follow a channel post"
+      },
+      {
+        "name": "manage",
+        "about": "create, rename and leave chats, add and remove members, create, edit and delete channels, notifications"
+      },
+      {
+        "name": "status",
+        "about": "your own presence, status message and work location"
+      },
+      {
+        "name": "calendar",
+        "about": "Outlook meetings, free/busy, create, respond to or delete a meeting, transcripts, join links"
+      },
+      {
+        "name": "cards",
+        "about": "the buttons and fields of a message's adaptive cards, and pressing one: approvals, polls, forms"
+      },
+      {
+        "name": "translate",
+        "about": "Teams' translation of messages"
+      },
+      {
+        "name": "copilot",
+        "about": "ask Copilot about a chat, where the organization has it"
+      },
+      {
+        "name": "watch",
+        "about": "live new messages, edits, typing and presence as JSON lines"
+      },
+      {
+        "name": "mcp",
+        "about": "a stdio MCP server: list_chats, list_channels, read_messages, recent_messages, search_messages, get_image, write_message, add_reaction, wait_for_event, list_meetings, find_availability, create_meeting, get_transcript, teams"
+      }
+    ]
+  }
+}

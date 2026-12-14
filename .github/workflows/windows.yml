@@ -1,0 +1,191 @@
+# The Windows depot, built on a GitHub-hosted runner (windows-latest).
+#
+# rusty-teams-clapp is public, and Arfium's own win-builder serves private repositories only, so
+# this one file differs from the family's: a fresh GitHub machine, free for a public
+# repository, with Rust and Node installed here rather than found on the machine.
+#
+# NOT RUN AUTOMATICALLY: there is no CI in this family. Start it by hand,
+#
+#   gh workflow run Windows -R arfium/rusty-teams-clapp --ref stage -f ref=stage
+#
+# `ref` is a branch, a tag or a FULL 40-character SHA: actions/checkout reads a short SHA
+# as a branch name and fails before building.
+#
+# and take the depot from the draft release it leaves:
+#
+#   gh release download windows-<sha9> -R arfium/rusty-teams-clapp
+#   gh release delete   windows-<sha9> -R arfium/rusty-teams-clapp -y
+# Publishing it stays a separate, deliberate step (`clappfather build`).
+name: Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to build (default: the branch dispatched on)'
+        required: false
+
+permissions:
+  contents: write # the draft release that carries the .clapp
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  depot:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+          # The whole history: check-manifest compares rusty-teams/ with the pinned upstream
+          # commit, which a one-commit clone does not have.
+          fetch-depth: 0
+
+      # package.sh and the manifest check read clatch.json with it.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # MSVC, with the C runtime linked in (.cargo/config.toml): the depot ships teams.exe
+      # and no VCRUNTIME140.dll.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: What this machine has
+        shell: bash
+        run: |
+          set -eu
+          for c in bash git node cargo rustc; do printf '%-6s %s\n' "$c" "$(command -v "$c" || echo missing)"; done
+          node --version; cargo --version; rustc -vV
+          ls -l "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          case "$host" in
+            *-msvc) ;;
+            *) echo "::error::$host is not MSVC; this depot ships no runtime DLLs"; exit 1 ;;
+          esac
+
+      - name: The tests
+        shell: bash
+        run: cargo test --locked
+
+      # The binary, then pkg/; package.sh runs the packaged binary once.
+      - name: Build and assemble pkg/
+        shell: bash
+        run: bash scripts/package.sh
+
+      - name: Check the manifest
+        shell: bash
+        run: node scripts/check-manifest.mjs
+
+      # The packaged exe RUNS here, and needs no DLL a fresh Windows lacks. This runner has
+      # the Visual C++ redistributable, so running is not proof: the import table is read.
+      # Nothing signs in: the data folder is empty, so every network verb must stop at
+      # exit 3 before a browser starts.
+      - name: Smoke-test the packaged binary
+        shell: bash
+        run: |
+          set -eu
+          if grep -a -q -i 'vcruntime140.dll' pkg/bin/teams.exe; then echo "::error::teams.exe imports VCRUNTIME140.dll"; exit 1; fi
+          w=$(mktemp -d)
+          export TEAMS_CLAPP_HOME="$w/data"
+          bin="$PWD/pkg/bin/teams.exe"
+          ( cd "$w"
+            "$bin" --version
+            "$bin" help | grep -q '^  teams mcp'
+            "$bin" files --help > /dev/null
+            code=0; "$bin" auth status > out 2>&1 || code=$?
+            [ "$code" = 3 ] || { echo "::error::teams auth status exited $code, expected 3"; cat out; exit 1; }
+            code=0; "$bin" read messages Ada > out 2>&1 || code=$?
+            [ "$code" = 3 ] || { echo "::error::teams read messages exited $code, expected 3"; cat out; exit 1; }
+            "$bin" search messages hello | grep -q '"hits"'
+            "$bin" chats list --cached > /dev/null
+            "$bin" auth logout > /dev/null
+            test ! -e "$TEAMS_CLAPP_HOME/browser-profile"
+            ( sleep 4
+              printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
+                '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+                '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+              sleep 4 ) | "$bin" mcp > mcp.out
+            grep -q 'write_message' mcp.out || { echo "::error::teams mcp listed no tools"; cat mcp.out; exit 1; } )
+          echo "the packaged binary answers, offline"
+
+      - name: Pack the .clapp
+        shell: bash
+        run: |
+          set -eu
+          id=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("clatch.json","utf8")).id)')
+          clapp="${id}-windows-x64.clapp"
+          rm -f "$clapp"
+          # A .clapp is a zip rooted at clatch.json. Git Bash has no `zip`, and its `tar` is
+          # GNU tar, which cannot write one; Windows' own bsdtar can, when told the format.
+          bsdtar="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"
+          ( cd pkg && "$bsdtar" --format zip -c -f "../$clapp" * )
+          "$bsdtar" -t -f "$clapp" | head -n 20
+          [ -s "$clapp" ] || { echo "::error::the .clapp is empty"; exit 1; }
+          sha256sum "$clapp" | tee "$clapp.sha256"
+          echo "CLAPP=$clapp" >> "$GITHUB_ENV"
+
+      # A draft release, not an artifact: artifacts count against the org's monthly Actions
+      # storage, which a free org runs out of (every Windows build failed at upload in
+      # November 2026); release files do not. A draft makes no tag and notifies nobody.
+      - name: Hand the .clapp over as a draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Inline, not a file in the repo: the workflow comes from the dispatched branch but the
+        # tree is inputs.ref, which may predate any such file. The owner then runs
+        #   gh release download windows-<sha9> -R <owner>/<repo>
+        #   gh release delete   windows-<sha9> -R <owner>/<repo> -y
+        run: |
+          node --input-type=module - "$CLAPP" "$CLAPP.sha256" <<'JS'
+          import fs from "node:fs";
+          import path from "node:path";
+          import { execFileSync } from "node:child_process";
+
+          const repo = process.env.GITHUB_REPOSITORY;
+          const token = process.env.GH_TOKEN;
+          const files = process.argv.slice(2);
+          if (!repo || !token || files.length === 0) throw new Error("needs GITHUB_REPOSITORY, GH_TOKEN and files");
+
+          // The commit that was BUILT (inputs.ref), not the one the workflow file came from.
+          const sha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+          const tag = `windows-${sha.slice(0, 9)}`;
+
+          async function gh(url, init = {}) {
+            const res = await fetch(url.startsWith("https:") ? url : `https://api.github.com/repos/${repo}${url}`, {
+              ...init,
+              headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", ...init.headers },
+            });
+            if (!res.ok) throw new Error(`${init.method ?? "GET"} ${url}: ${res.status} ${await res.text()}`);
+            return res.status === 204 ? null : res.json();
+          }
+
+          // A rebuild of the same commit replaces its draft rather than adding a second one.
+          for (const r of await gh("/releases?per_page=100")) {
+            if (r.draft && r.tag_name === tag) await gh(`/releases/${r.id}`, { method: "DELETE" });
+          }
+          const release = await gh("/releases", {
+            method: "POST",
+            body: JSON.stringify({
+              tag_name: tag,
+              target_commitish: sha,
+              name: tag,
+              draft: true,
+              body: "Windows depot for the owner to download. Never publish this draft: publishing makes a tag.",
+            }),
+          });
+          for (const file of files) {
+            const name = path.basename(file);
+            await gh(`https://uploads.github.com/repos/${repo}/releases/${release.id}/assets?name=${encodeURIComponent(name)}`, {
+              method: "POST",
+              headers: { "content-type": "application/octet-stream" },
+              body: fs.readFileSync(file),
+            });
+            console.log(`uploaded ${name}`);
+          }
+          console.log(`draft ${tag}: gh release download ${tag} -R ${repo}`);
+          JS

@@ -1,0 +1,39 @@
+[package]
+name = "teams"
+version = "0.1.0"
+edition = "2024"
+description = "Teams for agents, as a Clatch clapp:cli: rusty-teams' own crates behind one command line, no window."
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "teams"
+path = "src/main.rs"
+
+[dependencies]
+browser = { path = "rusty-teams/crates/browser" }
+chatsvc = { path = "rusty-teams/crates/chatsvc" }
+graph = { path = "rusty-teams/crates/graph" }
+session = { path = "rusty-teams/crates/session" }
+store = { path = "rusty-teams/crates/store" }
+teams-core = { path = "rusty-teams/crates/core" }
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# Upstream's MCP crate pins this version; the stdio transport is the one it does not use.
+rmcp = { version = "=3.5.1", features = ["server", "macros", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "process"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 16
+
+# Its own workspace: rusty-teams/ is upstream's, a workspace of its own whose GUI crates
+# this binary never builds.
+[workspace]
+exclude = ["rusty-teams"]
