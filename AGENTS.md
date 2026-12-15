@@ -9,8 +9,11 @@ control pipe, no signals; the type forbids both. (`CLAUDE.md` points here.
 ## Orient
 
 ```text
-agent ─ teams <verb> … ─▶ src/ ─▶ rusty-teams/crates/{core,graph,chatsvc,session,store,browser}
-                                   └─ sign-in browser: a Chromium profile of our own, headless
+agent ─ teams <verb> … ─▶ src/ ─▶ rusty-teams/crates/{core,graph,chatsvc,session,store}
+                           │
+                           └─ socket ─▶ teams __engine (the helper, detached, one per data folder)
+                                        └─ the Teams page: WKWebView (macOS) │ WebView2 (Windows,
+                                           crates/webview) │ an installed browser (--browser)
 agent ─ teams mcp ─▶ src/mcp.rs: upstream's tool names, each answered by the verb's own code
 ```
 
@@ -18,7 +21,9 @@ agent ─ teams mcp ─▶ src/mcp.rs: upstream's tool names, each answered by t
 |---|---|
 | `rusty-teams/` | upstream's tree, verbatim, at `package.json` `rusty-teams.commit`. Never edit it |
 | `src/cli.rs` | every verb and flag, and `HELP` — the agent's manual |
-| `src/connect.rs` | browser → session → `SyncEngine<Graph>`, as `app-state/src/backend.rs` builds them; the launcher that adds Edge on Windows |
+| `src/connect.rs` | helper → session → `SyncEngine<Graph>`, as `app-state/src/backend.rs` builds them; the installed-browser setup (the launcher that adds Edge on Windows) |
+| `src/engine/` | the helper: `client.rs` (start it, `RemoteTransport`), `helper.rs` (the socket server), `wire.rs` (the line protocol), `host.rs` (one engine; the system sign-in wait), `webkit.rs`, `webview2.rs`, `signin.rs` (upstream's sign-in check) |
+| `crates/webview/` | upstream's WebView2 host, copied; every change says "Teams clapp" (`NOTICE.md`) |
 | `src/home.rs` | the data folder: `TEAMS_CLAPP_HOME`, else `CLATCH_DATA_DIR`, else the platform's |
 | `src/view.rs` | a message or chat as JSON, from teams-core's own readers |
 | `src/*.rs` | one module per verb group; `out.rs` is the JSON and exit-code contract |
@@ -28,7 +33,7 @@ agent ─ teams mcp ─▶ src/mcp.rs: upstream's tool names, each answered by t
 
 | | |
 |---|---|
-| `npm run verify` | **the gate**: build → `pkg/` → every verb through the packaged binary with an empty HOME and data folder (help, usage errors, exit 3 signed out, the cache offline, logout) → an MCP session → `clatch validate` |
+| `npm run verify` | **the gate**: build → `pkg/` → every verb through the packaged binary with an empty HOME and data folder (help, usage errors, exit 3 signed out, the cache offline, logout) → the system engine's offline self test with no browser on PATH → the helper starts detached and stops → an MCP session → `clatch validate` |
 | `npm run check` | manifest ⇄ code, store text, the icon, `rusty-teams/` = the pinned tree, and **upstream's reach**: every `SyncEngine` method, MCP tool and teams-probe command reached or explained |
 | `npm test` | unit tests: naming conversations, the JSON views, mentions, reactions, images, MCP tools |
 | `npm run build` · `npm run pack` | the binary · the macOS `.clapp` and its `.sha256` |
@@ -53,12 +58,16 @@ Every work turn starts with `git fetch upstream`.
 ## Rules
 
 - **Never against a real account.** No test signs in or reaches Teams; `verify` runs with an
-  empty data folder, so every network verb must stop at exit 3 before a browser starts. The
-  proof that a Teams call works is upstream's code, which runs unchanged.
+  empty data folder, so every network verb must stop at exit 3 before any engine starts. The
+  engine itself is tested offline on a page of its own (`teams __selftest`). The proof that a
+  Teams call works is upstream's code, which runs unchanged.
+- **Assume nothing installed.** The sign-in lives in the operating system's own web engine;
+  an installed browser is opt-in (`--browser`) or the fallback, never a requirement.
 - **Every answer is JSON on stdout**, every failure one sentence on stderr, with the exit
   codes in `src/out.rs`. Help and errors name verbs exactly as `teams help` does.
 - **Writes go out at once.** The Clatch grant is the review; there is no proposal queue.
-- **No window code.** Sign-in is upstream's browser crate; nothing here draws.
+- **No window code of ours.** The only window is the engine's, holding Microsoft's sign-in
+  page; nothing here draws.
 - `teams mcp` speaks on stdin, so nothing it runs may read stdin (`send::forbid_stdin`).
 - `pkg/`, `target/` and `*.clapp` are derived and never committed.
 - The banner is chosen by Berkin from a contact sheet, through the master. None yet.

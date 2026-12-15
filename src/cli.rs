@@ -7,11 +7,12 @@ use clap::{Args, Parser, Subcommand};
 
 pub const HELP: &str = r#"teams - Teams for an agent: chats, channels, messages, files, people, presence and calendar.
 
-Built on rusty-teams (MIT), a native Teams client; this is its engine without the window. It
-signs in through a browser profile of its own that runs headless and shows a window only when
-Teams asks for a sign-in. Every answer is one JSON document on stdout. Exit codes: 0 done,
-1 Teams refused (stderr says why), 2 bad command line, 3 not signed in (run `teams auth login`),
-4 no Chromium browser for the sign-in.
+Built on rusty-teams (MIT), a native Teams client; this is its engine without the window. The
+Teams page runs hidden in the system's own web engine (WebKit on macOS, WebView2 on Windows),
+held by a background `teams` process that stops after 20 idle minutes; a window shows only
+for the Microsoft sign-in. `--browser` signs in through an installed browser instead. Every
+answer is one JSON document on stdout. Exit codes: 0 done, 1 Teams refused (stderr says why),
+2 bad command line, 3 not signed in (run `teams auth login`), 4 no web engine to sign in with.
 
 Conversations are named by id (from `teams chats list` or `teams channels list`) or by a piece
 of their title ("Ada", "Design / General"); a title that matches more than one is refused with
@@ -19,10 +20,11 @@ the candidates. Reads go to Teams first and answer from the local cache it fills
 skips the network.
 
 Sign-in (Clatch's login, loginCheck and logout):
-  teams auth login [--timeout SECS]   open the sign-in window, wait until Teams is signed in
-  teams auth status                   exit 0 and the account when signed in, exit 3 when not
-  teams auth logout                   stop the browser, erase its profile and the cache
-  teams auth stop                     stop the headless browser, keep the sign-in
+  teams auth login [--timeout SECS] [--browser]
+                                show the Microsoft sign-in, wait until Teams is signed in
+  teams auth status             exit 0 and the account when signed in, exit 3 when not
+  teams auth logout             stop the engine, erase the session and the cache
+  teams auth stop               stop the background engine, keep the sign-in
 
 Reading:
   teams chats list|show|members|folders …
@@ -158,17 +160,20 @@ pub enum Verb {
 
 #[derive(Subcommand)]
 pub enum Auth {
-    /// Open the sign-in window and wait until Teams is signed in
+    /// Show the Microsoft sign-in and wait until Teams is signed in
     Login {
         /// How long to wait for the sign-in, in seconds
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// Sign in through an installed browser instead of the system's web engine
+        #[arg(long)]
+        browser: bool,
     },
     /// Exit 0 with the account when signed in, 3 when not
     Status,
-    /// Stop the browser and erase its profile and the cache
+    /// Sign out: stop the engine, erase the session and the cache
     Logout,
-    /// Stop the headless browser; the sign-in stays
+    /// Stop the background engine; the sign-in stays
     Stop,
 }
 
@@ -267,10 +272,7 @@ pub enum Read {
         message_id: String,
     },
     /// Messages around one message, e.g. a search hit far back in a chat
-    Around {
-        chat: String,
-        message_id: String,
-    },
+    Around { chat: String, message_id: String },
     /// Who has read your latest messages in a chat
     Receipts {
         chat: String,
@@ -664,9 +666,15 @@ pub enum Manage {
     /// Delete a channel
     ChannelDelete { channel: String },
     /// Put a conversation into a chat folder (folder id from `chats folders`)
-    FolderAdd { conversation: String, folder_id: String },
+    FolderAdd {
+        conversation: String,
+        folder_id: String,
+    },
     /// Take a conversation out of a chat folder
-    FolderRemove { conversation: String, folder_id: String },
+    FolderRemove {
+        conversation: String,
+        folder_id: String,
+    },
     /// Pin a channel to the top of the list
     ChannelPin { channel: String },
     /// Unpin a channel

@@ -1,17 +1,16 @@
-//! The way in: upstream's sign-in browser, its session and its sync engine, put together the
-//! way rusty-teams' own backend does (app-state/src/backend.rs), minus the window.
+//! The way in: the engine helper's page (src/engine), its session and the sync engine, put
+//! together the way rusty-teams' own backend does (app-state/src/backend.rs), minus the window.
 //!
-//! The browser is upstream's `browser` crate: a Chromium profile of this clapp's own, headless
-//! unless Teams asks for a sign-in. It keeps running between calls, so the next call reuses the
-//! signed-in page instead of starting a browser; `teams auth stop` ends it.
+//! The installed-browser fallback is upstream's `browser` crate with a profile of this clapp's
+//! own; `sign_in_browser` sets it up for the helper.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use browser::{
-    ArgumentSpec, Browser, BrowserError, Config, Engine as BrowserEngine, LaunchRequest, Launcher,
-    LoginState, Owner, Platform, SystemLauncher, Timeouts,
+    ArgumentSpec, Browser, BrowserError, Config, LaunchRequest, Launcher, Owner, Platform,
+    SystemLauncher, Timeouts,
 };
 use graph::Graph;
 use session::{Session, SessionConfig};
@@ -131,17 +130,14 @@ impl Launcher for ClappLauncher {
     }
 }
 
-/// The sign-in browser of this clapp's profile. It is not started here.
+/// The installed browser with this clapp's profile, for the helper. It is not started here.
 pub fn sign_in_browser(home: &Home) -> Result<Browser, Failure> {
     let mut config = Config::detect().map_err(|error| Failure::browser(error.to_string()))?;
-    if config.engine == BrowserEngine::Firefox {
-        return Err(Failure::browser(
-            "only a Firefox-based browser was found. Teams signs in through a Chromium browser \
-             here: install Google Chrome, Microsoft Edge, Brave or Chromium"
-                .to_owned(),
-        ));
-    }
-    config.profile = home.profile().to_string_lossy().into_owned();
+    let profile = match config.engine {
+        browser::Engine::Firefox => home.firefox_profile(),
+        browser::Engine::Chromium => home.profile(),
+    };
+    config.profile = profile.to_string_lossy().into_owned();
     config.mode_file = home.mode_file();
     let probe = ClappLauncher {
         system: SystemLauncher::new(config.clone()),
@@ -149,7 +145,8 @@ pub fn sign_in_browser(home: &Home) -> Result<Browser, Failure> {
     };
     if config.executable().is_err() && probe.edge().is_none() {
         return Err(Failure::browser(
-            "no Chromium browser found: install Google Chrome, Microsoft Edge, Brave or Chromium"
+            "no browser found: install a Chromium or Firefox browser, or sign in without \
+             `--browser` to use the system's web engine"
                 .to_owned(),
         ));
     }
@@ -165,7 +162,11 @@ pub fn sign_in_browser(home: &Home) -> Result<Browser, Failure> {
         system: SystemLauncher::new(config.clone()),
         config: config.clone(),
     });
-    Ok(Browser::with_launcher(config, launcher, Timeouts::default()))
+    Ok(Browser::with_launcher(
+        config,
+        launcher,
+        Timeouts::default(),
+    ))
 }
 
 pub fn endpoint(browser: &Browser) -> String {
@@ -179,7 +180,9 @@ static STORE: std::sync::Mutex<Option<(PathBuf, Arc<Store>)>> = std::sync::Mutex
 pub fn open_store(home: &Home) -> Result<Arc<Store>, Failure> {
     home.ensure().map_err(Failure::failed)?;
     let path = home.database();
-    let mut slot = STORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slot = STORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((open, store)) = slot.as_ref()
         && *open == path
         && path.exists()
@@ -195,33 +198,32 @@ pub fn open_store(home: &Home) -> Result<Arc<Store>, Failure> {
 
 /// `auth logout` erases the database; the next call opens a new one.
 pub fn close_store() {
-    *STORE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    *STORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 }
 
-/// A signed-in session on the headless browser, or `Failure::signed_out`.
-pub async fn session(home: &Home) -> Result<(Browser, Session), Failure> {
+/// A signed-in session on the engine helper's page, and the engine's name; `Failure::signed_out`
+/// when there is no sign-in or Teams asks for one.
+pub async fn session(home: &Home) -> Result<(String, Session), Failure> {
     session::ensure_crypto_provider();
-    if !home.signed_in() {
+    let Some(kind) = home.engine() else {
         return Err(Failure::signed_out());
-    }
-    let browser = sign_in_browser(home)?;
-    if browser.is_visible_managed() && browser.is_running().await {
-        return Err(Failure::signed_out_pending());
-    }
-    browser
-        .ensure_running()
+    };
+    let client = crate::engine::connect(home, true)
+        .await?
+        .ok_or_else(|| Failure::failed("the engine helper did not start"))?;
+    let started = client
+        .request(serde_json::json!({"op": "start", "engine": kind.as_str()}))
         .await
-        .map_err(|error| Failure::browser(error.to_string()))?;
-    if let Ok(status) = browser.status().await
-        && status.login_state == LoginState::Required
-    {
-        return Err(Failure::signed_out());
-    }
-    let transport = browser::session_transport(&browser, &endpoint(&browser));
+        .map_err(|error| crate::engine::wire_failure(&error))?;
+    let engine = started["engine"].as_str().unwrap_or_default().to_owned();
+    let transport: Arc<dyn session::Transport> =
+        Arc::new(crate::engine::RemoteTransport::new(client, &started));
     let session = Session::with_transport(transport, SessionConfig::for_app())
         .await
         .map_err(Failure::from_session)?;
-    Ok((browser, session))
+    Ok((engine, session))
 }
 
 /// The sync engine over that session and the local cache, set up as rusty-teams sets up its own.

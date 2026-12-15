@@ -5,8 +5,11 @@
 #
 # Nothing here signs in or reaches Teams: the binary runs with a HOME and a data folder of its
 # own that hold no sign-in, so every network verb must stop at "not signed in" (exit 3)
-# before a browser starts. What talks to Teams is upstream's code, unchanged; what is tested
-# here is everything around it: the manual, the arguments, the exit codes, the cache, MCP.
+# before any engine starts. What talks to Teams is upstream's code, unchanged; what is tested
+# here is everything around it: the manual, the arguments, the exit codes, the cache, MCP,
+# and the web engine the sign-in lives in, checked offline with nothing installed: the
+# system's own engine on a page of its own (no Teams, no network, PATH without browsers),
+# and the background helper that holds it, started detached and stopped again.
 set -eu
 . "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/lib.sh"
 
@@ -42,7 +45,7 @@ expect 2 "a missing argument" read messages
 expect 2 "an unknown flag" chats list --no-such-flag
 ok "usage errors exit 2"
 
-step "signed out: nothing reaches Teams, nothing starts a browser"
+step "signed out: nothing reaches Teams, no engine starts"
 expect 3 "auth status" auth status
 grep -q 'teams auth login' "$W/err" || fail "\`$CLI auth status\` does not say how to sign in"
 for words in "chats list" "channels list" "read messages Ada" "read recent" "people search ada" \
@@ -52,7 +55,73 @@ for words in "chats list" "channels list" "read messages Ada" "read recent" "peo
   expect 3 "$words" $words
 done
 [ ! -e "$W/data/browser-profile" ] || fail "a signed-out verb created a browser profile"
-ok "every network verb answers exit 3 and names \`$CLI auth login\`"
+[ ! -e "$W/data/engine.log" ] || fail "a signed-out verb started the engine helper"
+ok "every network verb answers exit 3 and names \`$CLI auth login\`, no engine starts"
+
+step "the system web engine, offline, nothing installed"
+case "$(uname -s)" in
+  Darwin) want=webkit ;;
+  MINGW*|MSYS*|CYGWIN*) want=webview2 ;;
+  *) want= ;;
+esac
+# WebKit keeps identified stores under the account's real home, whatever HOME says.
+webkit_dir="$(node -e 'process.stdout.write(require("os").userInfo().homedir)')/Library/WebKit/$CLI"
+webkit_before="$([ -e "$webkit_dir" ] && echo yes || true)"
+if [ -n "$want" ]; then
+  # No browser on PATH: the engine is the operating system's, never an installed program.
+  (cd "$W" && env PATH="/usr/bin:/bin" HOME="$W/home" USERPROFILE="$W/home" TEAMS_CLAPP_HOME="$W/data" \
+    "$BIN" __selftest >"$W/out" 2>"$W/err" </dev/null) || fail "the engine self test failed:
+$(sed 's/^/      /' "$W/out" "$W/err")"
+  node -e '
+    const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    if (r.engine !== process.argv[2]) { console.error(`engine ${r.engine}, expected ${process.argv[2]}`); process.exit(1); }
+    if (process.argv[2] === "webkit")
+      for (const k of ["evaluate","await","statements","exception","binding","script","cookies","store_removed"])
+        if (r[k] !== true) { console.error(`self test step ${k} did not pass`); process.exit(1); }
+    if (process.argv[2] === "webkit" && !(r.remote?.evaluate && r.remote?.binding_event))
+      { console.error("the remote tab (over the socket) did not pass"); process.exit(1); }
+  ' "$W/out" "$want" || fail "engine self test report: $(cat "$W/out")"
+  [ ! -e "$W/data/engine.token" ] || fail "the self test left the helper running"
+  if [ "$want" = webkit ] && [ -z "$webkit_before" ] && [ -e "$webkit_dir" ]; then
+    fail "the self test left $webkit_dir behind"
+  fi
+  ok "$want: evaluate, bindings, injected scripts, cookies, its data store, a tab over the helper's socket"
+else
+  note "no system web engine on $(uname -s) — skipped"
+fi
+
+step "the engine helper starts detached and stops"
+# Through a pipe, as Clatch reads a command's output: a helper that kept the pipe would hold
+# this pipeline open for its whole life.
+( f __selftest helper </dev/null 2>"$W/err" | cat >"$W/out" ) &
+pipeline=$!
+waited=0
+while kill -0 "$pipeline" 2>/dev/null; do
+  [ "$waited" -lt 300 ] || { kill "$pipeline" 2>/dev/null || true; fail "the helper held the command's output open"; }
+  sleep 0.1; waited=$((waited + 1))
+done
+wait "$pipeline" || fail "\`$CLI __selftest helper\` failed: $(cat "$W/out" "$W/err")"
+pid="$(node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pid))' "$W/out")"
+if [ "$(uname -s)" = Darwin ] || [ "$(uname -s)" = Linux ]; then
+  kill -0 "$pid" 2>/dev/null || fail "the helper did not keep running after the command"
+  [ "$(ps -o pgid= -p "$pid" | tr -d ' ')" = "$pid" ] || fail "the helper shares the command's process group"
+fi
+expect 0 "auth stop" auth stop
+grep -q '"stopped": true' "$W/out" || fail "auth stop did not stop the helper: $(cat "$W/out")"
+[ ! -e "$W/data/engine.token" ] || fail "the stopped helper left its token"
+if [ "$(uname -s)" = Darwin ] || [ "$(uname -s)" = Linux ]; then
+  ! kill -0 "$pid" 2>/dev/null || fail "the helper still runs after auth stop"
+fi
+# A system sign-in's logout: the helper erases the engine's store without loading Teams.
+printf system >"$W/data/engine"
+if [ "$(uname -s)" = Darwin ]; then printf '3F2A9C1E-1B2C-4D3E-A4F5-0123456789AB' >"$W/data/webkit-store"; fi
+expect 0 "auth logout of a system sign-in" auth logout
+grep -q '"engine_cleared": true' "$W/out" || fail "logout did not clear the engine: $(cat "$W/out")"
+[ ! -e "$W/data/engine" ] && [ ! -e "$W/data/webkit-store" ] || fail "logout left the engine's files"
+[ ! -e "$W/data/engine.token" ] || fail "logout left the helper running"
+expect 0 "auth stop again" auth stop
+grep -q '"stopped": false' "$W/out" || fail "a second auth stop found a helper: $(cat "$W/out")"
+ok "its own process group, no inherited output, gone after \`$CLI auth stop\`; logout clears the engine"
 
 step "the cache, offline"
 expect 0 "chats list --cached" chats list --cached

@@ -1,6 +1,6 @@
 {
   "name": "teams",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Teams as a clapp:cli: rusty-teams' engine behind one command line for agents, no window.",
   "scripts": {

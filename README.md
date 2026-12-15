@@ -2,7 +2,7 @@
 
 [rusty-teams](https://github.com/danieldaeschle/rusty-teams), a native Microsoft Teams client
 in Rust, as a Clatch command line. This is its engine — the sync engine, Graph and chat
-service clients, the session, the local cache and the sign-in browser — without its window,
+service clients, the session, the local cache and its sign-in — without its window,
 so an agent can read and answer Teams chats and channels, search, share files, see people
 and presence, and work with the Outlook calendar.
 
@@ -13,28 +13,36 @@ same web APIs as the Teams web app, which can change at any time.
 
 ```sh
 clatch install ./com.arfium.teams-macos-arm64.clapp
-teams auth login     # a browser window opens once for the Teams sign-in
+teams auth login     # a window opens once for the Microsoft sign-in
 teams chats list
 ```
 
-Sign-in needs a Chromium browser on the machine: Google Chrome, Microsoft Edge, Brave,
-Chromium, Vivaldi or Helium (on Windows, the Edge every Windows has will do). It runs with a
-profile of its own, headless, and shows a window only when Teams asks for a sign-in. The
-Microsoft session stays in that profile; nothing here sees a password. The browser keeps
-running between calls so the next one is fast; `teams auth stop` ends it.
+Nothing needs to be installed. The Teams page runs hidden in the system's own web engine —
+WebKit on macOS (a data store of its own in `~/Library/WebKit/teams/WebsiteDataStore/`, so
+Safari is never touched), WebView2 on Windows (a user data folder in the data folder) — and a
+window shows only for the Microsoft sign-in. `teams auth logout` removes either.
+The Microsoft session stays in that engine's store; nothing here sees a password.
+
+A background `teams` process (the engine helper) holds the page for every command, so the
+next one is fast. It starts with the first command that needs Teams, detached from it, and
+stops after 20 idle minutes; `teams auth stop` ends it sooner.
+
+`teams auth login --browser` signs in through an installed browser instead (Chrome, Edge,
+Brave, Chromium, Vivaldi, Helium, or Firefox, Zen, LibreWolf, Floorp), with a profile of its
+own. Login also takes that path when the system engine cannot start.
 
 ## The verbs
 
 `teams help` is the agent's manual; `teams <verb> --help` lists each verb's subcommands and
 flags. Every verb is its own grant in Clatch, so reading and sending can be allowed apart.
 Answers are one JSON document on stdout. Exit codes: 0 done, 1 Teams refused, 2 bad command
-line, 3 not signed in, 4 no browser to sign in with.
+line, 3 not signed in, 4 no web engine to sign in with.
 
 Conversations are named by id or by a piece of their title (`"Ada"`, `"Design / General"`).
 
 | verb | what | rusty-teams |
 |---|---|---|
-| `auth login\|status\|logout\|stop` | sign in, check, sign out (erases profile and cache), stop the browser | `browser` crate: `login_window`, `teams_sign_in_ready`, `headless` |
+| `auth login\|status\|logout\|stop` | sign in, check, sign out (erases the session and the cache), stop the engine | WebKit or `webview` (WebView2), the sign-in check of `browser`; `--browser`: `browser` crate |
 | `chats list\|show\|members\|folders` | chats newest first, one chat, members, folders | `refresh_sidebar`, `chat_folders` |
 | `channels list\|show\|members\|tags` | teams and channels, one channel (description, members, tabs, links), members, tags | `channel_description`, `team_members`, `team_tags` |
 | `read messages\|thread\|message\|around\|receipts\|recent\|activity\|pinned\|saved\|calls\|scheduled` | messages with text, files, images, reactions, mentions, quotes, forwards, cards, links | `fetch_newer`, `load_older`, `refresh_thread`, `load_window`, `refresh_receipts`, `refresh_activity`, `chat_pins`, `list_saved`, `list_call_logs` |

@@ -4,13 +4,13 @@
   "id": "com.arfium.teams",
   "name": "Teams",
   "description": "Catch up on, search and answer your Teams chats and channels, with help.",
-  "about": "Your Teams chats and channels, with help. Your agent can catch you up on what is new, find old messages, answer in chats and threads, react, share and fetch files, see who is around, and plan meetings in your Outlook calendar. Reading and sending are separate permissions. Sign in once with your work account in your browser; Chrome, Edge or another Chromium browser is needed. Your sign-in stays on your computer. Built from the open-source rusty-teams; not made by its authors.",
+  "about": "Your Teams chats and channels, with help. Your agent can catch you up on what is new, find old messages, answer in chats and threads, react, share and fetch files, see who is around, and plan meetings in your Outlook calendar. Reading and sending are separate permissions. Sign in once with your work account; there is nothing else to install. Your sign-in stays on your computer. Built from the open-source rusty-teams; not made by its authors.",
   "tags": [
     "communication",
     "chat",
     "productivity"
   ],
-  "version": "0.1.0",
+  "version": "0.1.1",
   "icon": "assets/icon.png",
   "connector": {
     "cli": "teams",
@@ -21,7 +21,7 @@
     "commands": [
       {
         "name": "auth",
-        "about": "sign in through the browser, check the sign-in, sign out, stop the background browser"
+        "about": "sign in, check the sign-in, sign out, stop the background engine"
       },
       {
         "name": "chats",

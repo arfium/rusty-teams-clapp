@@ -84,7 +84,7 @@ jobs:
       # The packaged exe RUNS here, and needs no DLL a fresh Windows lacks. This runner has
       # the Visual C++ redistributable, so running is not proof: the import table is read.
       # Nothing signs in: the data folder is empty, so every network verb must stop at
-      # exit 3 before a browser starts.
+      # exit 3 before any engine starts. The engine helper and WebView2 are checked offline.
       - name: Smoke-test the packaged binary
         shell: bash
         run: |
@@ -110,7 +110,31 @@ jobs:
                 '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
                 '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
               sleep 4 ) | "$bin" mcp > mcp.out
-            grep -q 'write_message' mcp.out || { echo "::error::teams mcp listed no tools"; cat mcp.out; exit 1; } )
+            grep -q 'write_message' mcp.out || { echo "::error::teams mcp listed no tools"; cat mcp.out; exit 1; }
+            test ! -e "$TEAMS_CLAPP_HOME/engine.log" || { echo "::error::a signed-out verb started the engine helper"; exit 1; }
+            # The helper starts detached: through a pipe, the command ends while it runs on.
+            ( "$bin" __selftest helper < /dev/null 2> helper.err | cat > helper.out ) &
+            pipeline=$!; waited=0
+            while kill -0 "$pipeline" 2>/dev/null; do
+              [ "$waited" -lt 300 ] || { echo "::error::the helper held the command's output open"; exit 1; }
+              sleep 0.1; waited=$((waited + 1))
+            done
+            wait "$pipeline" || { echo "::error::teams __selftest helper failed"; cat helper.out helper.err; exit 1; }
+            grep -q '"pid"' helper.out || { echo "::error::the helper did not answer"; cat helper.out; exit 1; }
+            "$bin" auth stop | grep -q '"stopped": true' || { echo "::error::auth stop did not stop the helper"; exit 1; }
+            "$bin" auth stop | grep -q '"stopped": false' || { echo "::error::a second auth stop found a helper"; exit 1; }
+            # A WebView2 sign-in's logout clears the engine without loading Teams.
+            printf system > "$TEAMS_CLAPP_HOME/engine"
+            "$bin" auth logout | grep -q '"engine_cleared": true' || { echo "::error::logout did not clear the engine"; exit 1; }
+            test ! -e "$TEAMS_CLAPP_HOME/engine" || { echo "::error::logout left the engine file"; exit 1; }
+            # WebView2, the engine Windows carries: an environment in a folder of its own, offline.
+            code=0; "$bin" __selftest > selftest.out 2> selftest.err || code=$?
+            case "$code" in
+              0) grep -q '"engine": "webview2"' selftest.out || { echo "::error::the self test named another engine"; cat selftest.out; exit 1; }
+                 cat selftest.out ;;
+              4) echo "::warning::this runner has no WebView2 runtime: $(cat selftest.err)" ;;
+              *) echo "::error::the engine self test exited $code"; cat selftest.out selftest.err; exit 1 ;;
+            esac )
           echo "the packaged binary answers, offline"
 
       - name: Pack the .clapp

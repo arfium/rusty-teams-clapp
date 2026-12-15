@@ -8,6 +8,7 @@ mod cards;
 mod chats;
 mod cli;
 mod connect;
+mod engine;
 mod files;
 mod home;
 mod manage;
@@ -55,9 +56,71 @@ fn fail(failure: Failure) -> ExitCode {
     ExitCode::from(failure.code as u8)
 }
 
+/// `teams __selftest`: the offline check of the system engine, through a helper of its own that
+/// stops after. `teams __selftest helper` only starts the helper and leaves it running, for the
+/// gate that proves it starts detached.
+fn selftest(home: &Home, helper_only: bool) -> Outcome {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Failure::failed(error.to_string()))?;
+    let outcome = runtime.block_on(async {
+        let client = engine::connect(home, true)
+            .await?
+            .ok_or_else(|| Failure::failed("the engine helper did not start"))?;
+        if helper_only {
+            return client
+                .request(serde_json::json!({"op": "ping"}))
+                .await
+                .map_err(|error| engine::wire_failure(&error));
+        }
+        let report = client
+            .request(serde_json::json!({"op": "selftest"}))
+            .await
+            .map_err(|error| engine::wire_failure(&error));
+        #[cfg(target_os = "macos")]
+        let report = match report {
+            Ok(mut report) => engine::remote_selftest(&client).await.map(|remote| {
+                report["remote"] = remote;
+                report
+            }),
+            failed => failed,
+        };
+        let _ = client.request(serde_json::json!({"op": "stop"})).await;
+        drop(client);
+        engine::client_wait_for_exit(home).await;
+        engine::remove_empty_webkit_folders();
+        report
+    });
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    outcome
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().collect();
-    if matches!(arguments.get(1).map(String::as_str), None | Some("help" | "-h" | "--help")) {
+    if let Some(hidden @ (engine::HELPER_ARG | engine::SELFTEST_ARG)) =
+        arguments.get(1).map(String::as_str)
+    {
+        let home = match Home::resolve() {
+            Ok(home) => home,
+            Err(message) => return fail(Failure::failed(message)),
+        };
+        if hidden == engine::HELPER_ARG {
+            return engine::run_helper(home);
+        }
+        let helper_only = arguments.get(2).map(String::as_str) == Some("helper");
+        return match selftest(&home, helper_only) {
+            Ok(report) => {
+                out::print(&report);
+                ExitCode::SUCCESS
+            }
+            Err(failure) => fail(failure),
+        };
+    }
+    if matches!(
+        arguments.get(1).map(String::as_str),
+        None | Some("help" | "-h" | "--help")
+    ) {
         print!("{HELP}");
         return ExitCode::SUCCESS;
     }
@@ -73,7 +136,10 @@ fn main() -> ExitCode {
         Ok(home) => home,
         Err(message) => return fail(Failure::failed(message)),
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => return fail(Failure::failed(error.to_string())),
     };

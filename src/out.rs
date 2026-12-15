@@ -7,7 +7,7 @@
 //! | 1 | Teams or the cache refused; stderr says why |
 //! | 2 | the command line is wrong |
 //! | 3 | not signed in: run `teams auth login` |
-//! | 4 | no usable browser for the sign-in |
+//! | 4 | no web engine to sign in with: neither the system's nor an installed browser |
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -53,6 +53,14 @@ impl Failure {
 
     pub fn browser(message: String) -> Failure {
         Failure { code: 4, message }
+    }
+
+    /// A session error from the engine itself: no engine to start is exit 4.
+    pub fn from_engine(error: session::Error) -> Failure {
+        match error {
+            session::Error::NoBrowser { reason, .. } => Failure::browser(reason),
+            other => Failure::from_session(other),
+        }
     }
 
     pub fn from_session(error: session::Error) -> Failure {

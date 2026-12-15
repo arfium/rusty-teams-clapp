@@ -3,6 +3,21 @@
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre-1.0, so a minor bump may
 break: SemVer 0.x rules. One entry per published version; the rusty-teams inside each is named.
 
+## [0.1.1] - 2026-12-15
+
+### Fixed
+- Sign-in no longer needs a browser installed. 0.1.0 required Chrome, Edge or another Chromium
+  browser and refused Firefox, so a machine with neither could not sign in.
+
+### Changed
+- The Teams page now runs in the system's own web engine, WebKit on macOS and WebView2 on
+  Windows (upstream's WebView2 host, `crates/webview`). A background `teams` process holds it
+  for every command and stops after 20 idle minutes; `teams auth stop` ends it sooner. A
+  window shows only for the Microsoft sign-in.
+- `teams auth login --browser` signs in through an installed browser instead, Firefox
+  included. Login also falls back to it when the system engine cannot start.
+- Data folders signed in with 0.1.0 keep their browser sign-in.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

@@ -1,23 +1,25 @@
-//! `teams auth`: the sign-in browser's life. Login shows upstream's sign-in window and waits
-//! until the Teams page holds its token (browser `teams_sign_in_ready`), then hides it again,
-//! the way rusty-teams' own `hide_after_login` does.
+//! `teams auth`: the sign-in and the engine helper's life. Login asks the helper to show the
+//! Microsoft sign-in (the system's web engine, or an installed browser with `--browser`) and
+//! waits until Teams holds its token; the page then stays hidden in the helper.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use graph::Graph;
 use serde_json::json;
 
 use crate::cli::Auth;
 use crate::connect;
+use crate::engine::{self, Kind};
 use crate::home::Home;
 use crate::out::{Failure, Outcome};
 
-const POLL: Duration = Duration::from_secs(2);
 const STATUS_WAIT: Duration = Duration::from_secs(90);
 
 pub async fn run(command: Auth, home: &Home) -> Outcome {
     match command {
-        Auth::Login { timeout } => login(home, Duration::from_secs(timeout)).await,
+        Auth::Login { timeout, browser } => {
+            login(home, Duration::from_secs(timeout), browser).await
+        }
         Auth::Status => status(home).await,
         Auth::Logout => logout(home).await,
         Auth::Stop => stop(home).await,
@@ -25,7 +27,7 @@ pub async fn run(command: Auth, home: &Home) -> Outcome {
 }
 
 async fn account(home: &Home) -> Outcome {
-    let (browser, session) = connect::session(home).await?;
+    let (engine, session) = connect::session(home).await?;
     let me = tokio::time::timeout(STATUS_WAIT, Graph::new(session.clone()).me())
         .await
         .map_err(|_| Failure::failed("Teams did not answer within 90 seconds"))??;
@@ -43,53 +45,52 @@ async fn account(home: &Home) -> Outcome {
             "email": me.mail.or(me.user_principal_name),
             "job_title": me.job_title,
         },
-        "browser": browser.config().executable().ok().map(|path| path.display().to_string()),
-        "port": browser.config().port,
+        "engine": engine,
     }))
 }
 
-async fn login(home: &Home, timeout: Duration) -> Outcome {
+fn remember(home: &Home, kind: Kind) -> Result<(), Failure> {
+    std::fs::write(home.engine_file(), kind.as_str())
+        .map_err(|error| Failure::failed(format!("{}: {error}", home.engine_file().display())))
+}
+
+async fn login_in(home: &Home, kind: Kind, timeout: Duration) -> Result<(), Failure> {
+    let client = engine::connect(home, true)
+        .await?
+        .ok_or_else(|| Failure::failed("the engine helper did not start"))?;
+    client
+        .request(json!({"op": "login", "engine": kind.as_str(), "timeout": timeout.as_secs()}))
+        .await
+        .map_err(|error| engine::wire_failure(&error))?;
+    remember(home, kind)
+}
+
+async fn login(home: &Home, timeout: Duration, browser: bool) -> Outcome {
     session::ensure_crypto_provider();
     home.ensure().map_err(Failure::failed)?;
-    if home.signed_in()
-        && let Ok(answer) = account(home).await
-    {
+    let wanted = if browser { Kind::Browser } else { Kind::System };
+    let same_engine = home.engine() == Some(wanted) || !browser && home.engine().is_some();
+    if same_engine && let Ok(answer) = account(home).await {
         return Ok(answer);
     }
-    let browser = connect::sign_in_browser(home)?;
-    browser
-        .login_window()
-        .await
-        .map_err(|error| Failure::browser(format!("the sign-in window did not open: {error}")))?;
-    eprintln!(
-        "teams: a browser window shows the Teams sign-in; sign in there (waiting up to {} s)",
-        timeout.as_secs()
-    );
-    let started = Instant::now();
-    loop {
-        tokio::time::sleep(POLL).await;
-        if browser.teams_sign_in_ready().await {
-            break;
+    match login_in(home, wanted, timeout).await {
+        // The system engine cannot start here (WebView2 missing, say): an installed browser can.
+        Err(failure) if failure.code == 4 && wanted == Kind::System => {
+            eprintln!(
+                "teams: the system web engine is not available ({}); trying an installed browser",
+                failure.message
+            );
+            login_in(home, Kind::Browser, timeout)
+                .await
+                .map_err(|browser| {
+                    Failure::browser(format!(
+                        "no web engine to sign in with: {}; {}",
+                        failure.message, browser.message
+                    ))
+                })?;
         }
-        if !browser.is_running().await {
-            return Err(Failure::failed(
-                "the sign-in window was closed before Teams was signed in",
-            ));
-        }
-        if started.elapsed() > timeout {
-            return Err(Failure {
-                code: crate::out::SIGNED_OUT,
-                message: format!(
-                    "not signed in after {} s; the window stays open, finish there and run `teams auth status`",
-                    timeout.as_secs()
-                ),
-            });
-        }
+        outcome => outcome?,
     }
-    browser
-        .headless()
-        .await
-        .map_err(|error| Failure::browser(format!("signed in, but the browser did not go headless: {error}")))?;
     account(home).await
 }
 
@@ -100,43 +101,66 @@ async fn status(home: &Home) -> Outcome {
     account(home).await
 }
 
-async fn stop_browser(home: &Home) -> Result<bool, Failure> {
-    if !home.profile().exists() {
-        return Ok(false);
-    }
-    let browser = connect::sign_in_browser(home)?;
-    let running = browser.is_running().await;
-    if running {
-        browser
-            .stop_or_kill()
-            .await
-            .map_err(|error| Failure::browser(format!("the browser did not stop: {error}")))?;
-    }
-    Ok(running)
-}
-
 async fn stop(home: &Home) -> Outcome {
-    let stopped = stop_browser(home).await?;
-    Ok(json!({"stopped": stopped}))
+    let Some(client) = engine::connect(home, false).await? else {
+        return Ok(json!({"stopped": false}));
+    };
+    let _ = client.request(json!({"op": "stop"})).await;
+    drop(client);
+    engine::client_wait_for_exit(home).await;
+    Ok(json!({"stopped": true}))
 }
 
 async fn logout(home: &Home) -> Outcome {
-    let stopped = match stop_browser(home).await {
-        Ok(stopped) => stopped,
-        // No browser on this machine: there is nothing running to stop, only files to erase.
-        Err(Failure { code: 4, .. }) => false,
-        Err(failure) => return Err(failure),
-    };
+    // The helper erases what its engine keeps outside these files (the WebKit data store),
+    // then stops.
+    let engine = home.engine();
+    let mut forgot = false;
+    if engine.is_some() || home.webkit_store().exists() {
+        let kind = engine.unwrap_or(Kind::System);
+        match engine::connect(home, true).await {
+            Ok(Some(client)) => {
+                let answer = client
+                    .request(json!({"op": "forget", "engine": kind.as_str()}))
+                    .await;
+                drop(client);
+                engine::client_wait_for_exit(home).await;
+                engine::remove_empty_webkit_folders();
+                forgot = answer.is_ok();
+                if let Err(error) = answer {
+                    let failure = engine::wire_failure(&error);
+                    // No engine on this machine: nothing runs, only files to erase.
+                    if failure.code != 4 {
+                        return Err(failure);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(failure) if failure.code == 4 => {}
+            Err(failure) => return Err(failure),
+        }
+    } else if let Some(client) = engine::connect(home, false).await? {
+        let _ = client.request(json!({"op": "stop"})).await;
+        drop(client);
+        engine::client_wait_for_exit(home).await;
+    }
     connect::close_store();
     let mut erased = Vec::new();
-    for path in [home.profile(), home.images()] {
+    for path in [
+        home.profile(),
+        home.firefox_profile(),
+        home.images(),
+        home.webview2(),
+    ] {
         if path.exists() {
-            std::fs::remove_dir_all(&path)?;
+            remove_dir(&path).await?;
             erased.push(path.display().to_string());
         }
     }
     let database = home.database();
     for path in [
+        home.engine_file(),
+        home.webkit_store(),
         home.mode_file(),
         database.clone(),
         database.with_extension("sqlite-wal"),
@@ -147,5 +171,23 @@ async fn logout(home: &Home) -> Outcome {
             erased.push(path.display().to_string());
         }
     }
-    Ok(json!({"signed_in": false, "browser_stopped": stopped, "erased": erased}))
+    Ok(json!({"signed_in": false, "engine_cleared": forgot, "erased": erased}))
+}
+
+/// Removes `path`, retrying for a few seconds: on Windows an engine process that just ended
+/// may still hold a file in it.
+async fn remove_dir(path: &std::path::Path) -> Result<(), Failure> {
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if tries >= 20 => {
+                return Err(Failure::failed(format!("{}: {error}", path.display())));
+            }
+            Err(_) => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
 }
