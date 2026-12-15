@@ -37,15 +37,16 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSDate, NSDictionary, NSError, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires,
-    NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookieSameSiteLax, NSHTTPCookieSameSitePolicy,
-    NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure, NSHTTPCookieValue, NSNumber, NSProcessInfo,
-    NSString, NSURL, NSURLRequest, NSUUID,
+    NSArray, NSBundle, NSDate, NSDictionary, NSError, NSHTTPCookie, NSHTTPCookieDomain,
+    NSHTTPCookieExpires, NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookieSameSiteLax,
+    NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure, NSHTTPCookieValue,
+    NSNumber, NSProcessInfo, NSString, NSURL, NSURLRequest, NSUUID,
 };
 use objc2_web_kit::{
-    WKContentWorld, WKNavigation, WKNavigationDelegate, WKScriptMessage, WKScriptMessageHandler,
-    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
-    WKWebViewConfiguration, WKWebsiteDataStore,
+    WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationDelegate, WKScriptMessage,
+    WKScriptMessageHandler, WKUIDelegate, WKUserContentController, WKUserScript,
+    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKWindowFeatures,
 };
 use serde_json::{Value, json};
 use session::{
@@ -148,9 +149,50 @@ struct PageState {
     /// Binding name to the number of tab channels that added it.
     bindings: HashMap<String, usize>,
     subscribers: Vec<mpsc::UnboundedSender<TabEvent>>,
+    /// Windows the page opened (a Microsoft sign-in popup), each with its own web view.
+    popups: Vec<Popup>,
+    ui: Retained<UiDelegate>,
     _handler: Retained<BindingHandler>,
     _delegate: Retained<NavigationDelegate>,
 }
+
+struct Popup {
+    webview: Retained<WKWebView>,
+    window: Retained<NSWindow>,
+    _watch: Retained<PopupWatch>,
+}
+
+/// What the page's popups did, for the self test and the sign-in wait.
+#[derive(Debug, Clone, Copy, Default)]
+struct PopupLog {
+    opened: usize,
+    loaded: usize,
+    closed: usize,
+}
+
+static POPUPS: Mutex<Option<HashMap<u32, PopupLog>>> = Mutex::new(None);
+
+fn popup_log(page: u32) -> PopupLog {
+    POPUPS
+        .lock()
+        .expect("popups")
+        .as_ref()
+        .and_then(|pages| pages.get(&page).copied())
+        .unwrap_or_default()
+}
+
+fn note_popup(page: u32, change: impl FnOnce(&mut PopupLog)) {
+    let mut pages = POPUPS.lock().expect("popups");
+    change(
+        pages
+            .get_or_insert_with(HashMap::new)
+            .entry(page)
+            .or_default(),
+    );
+}
+
+/// A sign-in is running: the Teams page's popups show even before its own window does.
+static SIGNING_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     static PAGES: RefCell<HashMap<u32, PageState>> = RefCell::new(HashMap::new());
@@ -286,6 +328,154 @@ define_class!(
     }
 );
 
+define_class!(
+    /// Opens what the page opens with `window.open` (Microsoft's sign-in can be a popup) as a
+    /// window of its own, in the page's configuration so the opener link and the session hold,
+    /// and closes it when the page or the popup calls `window.close()`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PageIvars]
+    struct UiDelegate;
+
+    unsafe impl NSObjectProtocol for UiDelegate {}
+
+    unsafe impl WKUIDelegate for UiDelegate {
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_web_view(
+            &self,
+            _webview: &WKWebView,
+            configuration: &WKWebViewConfiguration,
+            _action: &WKNavigationAction,
+            _features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            open_popup(
+                MainThreadMarker::from(self),
+                self.ivars().page,
+                configuration,
+            )
+        }
+
+        #[unsafe(method(webViewDidClose:))]
+        fn did_close(&self, webview: &WKWebView) {
+            close_popup(self.ivars().page, webview);
+        }
+    }
+);
+
+impl UiDelegate {
+    fn new(mtm: MainThreadMarker, page: u32) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PageIvars { page });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+define_class!(
+    /// A popup's loads, counted for its page.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PageIvars]
+    struct PopupWatch;
+
+    unsafe impl NSObjectProtocol for PopupWatch {}
+
+    unsafe impl WKNavigationDelegate for PopupWatch {
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn did_finish(&self, _webview: &WKWebView, _navigation: Option<&WKNavigation>) {
+            note_popup(self.ivars().page, |log| log.loaded += 1);
+        }
+    }
+);
+
+impl PopupWatch {
+    fn new(mtm: MainThreadMarker, page: u32) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PageIvars { page });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn popup_window(mtm: MainThreadMarker, title: &str, size: CGSize) -> Retained<NSWindow> {
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), size),
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::Miniaturizable
+                | NSWindowStyleMask::Resizable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(&NSString::from_str(title));
+    window.center();
+    window
+}
+
+/// The web view WebKit asked for: it must use `configuration`, which carries the opener.
+/// Its window shows when its page's window shows, or while the Teams sign-in runs.
+fn open_popup(
+    mtm: MainThreadMarker,
+    page: u32,
+    configuration: &WKWebViewConfiguration,
+) -> Option<Retained<WKWebView>> {
+    let (ui, parent_shown) = with_page(page, |state| (state.ui.clone(), state.window.isVisible()))?;
+    let size = CGSize::new(520.0, 680.0);
+    let webview = unsafe {
+        WKWebView::initWithFrame_configuration(
+            WKWebView::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), size),
+            configuration,
+        )
+    };
+    unsafe {
+        webview.setCustomUserAgent(Some(&NSString::from_str(&user_agent())));
+        webview.setUIDelegate(Some(ProtocolObject::from_ref(&*ui)));
+    }
+    let watch = PopupWatch::new(mtm, page);
+    unsafe { webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*watch))) };
+    let window = popup_window(mtm, "Sign-in", size);
+    window.setContentView(Some(&webview));
+    if parent_shown || (page == TEAMS_PAGE && SIGNING_IN.load(Ordering::SeqCst)) {
+        window.makeKeyAndOrderFront(None);
+        NSApplication::sharedApplication(mtm).activate();
+    }
+    with_page(page, |state| {
+        state.popups.push(Popup {
+            webview: webview.clone(),
+            window,
+            _watch: watch,
+        })
+    });
+    note_popup(page, |log| log.opened += 1);
+    Some(webview)
+}
+
+fn close_popup(page: u32, webview: &WKWebView) {
+    let popup = with_page(page, |state| {
+        let index = state
+            .popups
+            .iter()
+            .position(|popup| std::ptr::eq(&*popup.webview, webview))?;
+        Some(state.popups.remove(index))
+    })
+    .flatten();
+    if let Some(popup) = popup {
+        popup.window.orderOut(None);
+        popup.window.setContentView(None);
+        popup.window.close();
+        note_popup(page, |log| log.closed += 1);
+    }
+}
+
+/// Whether one of the Teams page's popups is on screen.
+fn popup_shown(page: u32) -> bool {
+    with_page(page, |state| {
+        state.popups.iter().any(|popup| popup.window.isVisible())
+    })
+    .unwrap_or(false)
+}
+
 impl NavigationDelegate {
     fn new(mtm: MainThreadMarker, page: u32) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(PageIvars { page });
@@ -312,15 +502,26 @@ fn failed(page: u32, webview: &WKWebView, error: &NSError) {
 /// accepts the browsers it supports (upstream gives headless Chrome a desktop Chrome agent for
 /// the same reason).
 fn user_agent() -> String {
+    // Safari ships inside macOS (its system cryptex): its version is the one Safari sends.
+    let installed = NSBundle::bundleWithPath(&NSString::from_str("/Applications/Safari.app"))
+        .and_then(|bundle| {
+            bundle.objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString"))
+        })
+        .and_then(|version| {
+            version
+                .downcast_ref::<NSString>()
+                .map(|text| text.to_string())
+        })
+        .filter(|version| version.split('.').all(|part| part.parse::<u32>().is_ok()));
     let major = NSProcessInfo::processInfo()
         .operatingSystemVersion()
         .majorVersion;
-    let safari = match major {
+    let safari = installed.unwrap_or_else(|| match major {
         ..=13 => "17.0".to_owned(),
         14 => "17.6".to_owned(),
         15 => "18.6".to_owned(),
         major => format!("{major}.0"),
-    };
+    });
     format!(
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{safari} Safari/605.1.15"
     )
@@ -365,7 +566,12 @@ fn create_page(
     let identifier = uuid(store)?;
     let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, mtm) };
     let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
-    unsafe { configuration.setWebsiteDataStore(&store) };
+    unsafe {
+        configuration.setWebsiteDataStore(&store);
+        configuration
+            .preferences()
+            .setJavaScriptCanOpenWindowsAutomatically(true);
+    }
     let content = unsafe { WKUserContentController::new(mtm) };
     let handler = BindingHandler::new(mtm, page);
     unsafe {
@@ -381,24 +587,17 @@ fn create_page(
     };
     unsafe { webview.setCustomUserAgent(Some(&NSString::from_str(&user_agent()))) };
     let delegate = NavigationDelegate::new(mtm, page);
-    unsafe { webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            frame,
-            NSWindowStyleMask::Titled
-                | NSWindowStyleMask::Closable
-                | NSWindowStyleMask::Miniaturizable
-                | NSWindowStyleMask::Resizable,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(&NSString::from_str("Teams sign-in"));
+    let ui = UiDelegate::new(mtm, page);
+    unsafe {
+        webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        webview.setUIDelegate(Some(ProtocolObject::from_ref(&*ui)));
+    }
+    let window = popup_window(mtm, "Teams sign-in", frame.size);
     window.setContentView(Some(&webview));
-    window.center();
     forget_seen(page);
+    if let Some(pages) = POPUPS.lock().expect("popups").as_mut() {
+        pages.remove(&page);
+    }
     load(&webview, first)?;
     PAGES.with(|pages| {
         pages.borrow_mut().insert(
@@ -411,6 +610,8 @@ fn create_page(
                 scripts: Vec::new(),
                 bindings: HashMap::new(),
                 subscribers: Vec::new(),
+                popups: Vec::new(),
+                ui,
                 _handler: handler,
                 _delegate: delegate,
             },
@@ -426,6 +627,11 @@ fn close_page(page: u32) {
             state.webview.stopLoading();
             state.content.removeAllUserScripts();
             state.content.removeAllScriptMessageHandlers();
+        }
+        for popup in &state.popups {
+            popup.window.orderOut(None);
+            popup.window.setContentView(None);
+            popup.window.close();
         }
         state.window.orderOut(None);
         state.window.setContentView(None);
@@ -1129,7 +1335,8 @@ impl Page for WebKitHost {
     fn shown(&self) -> BoxFuture<'_, bool> {
         Box::pin(async move {
             on_main(|_, reply| {
-                reply.send(with_page(TEAMS_PAGE, |state| state.window.isVisible()).unwrap_or(false))
+                let main = with_page(TEAMS_PAGE, |state| state.window.isVisible()).unwrap_or(false);
+                reply.send(main || popup_shown(TEAMS_PAGE))
             })
             .await
             .unwrap_or(false)
@@ -1176,7 +1383,28 @@ impl Host for WebKitHost {
     fn login(&self, timeout: Duration) -> BoxFuture<'_, std::result::Result<(), Failure>> {
         Box::pin(async move {
             self.ensure().await?;
-            host::system_login(self, timeout).await
+            SIGNING_IN.store(true, Ordering::SeqCst);
+            let outcome = host::system_login(self, timeout).await;
+            SIGNING_IN.store(false, Ordering::SeqCst);
+            if outcome.is_ok() {
+                // A popup the sign-in left open goes with it.
+                on_main(|_, reply: Responder<()>| {
+                    let open: Vec<Retained<WKWebView>> = with_page(TEAMS_PAGE, |state| {
+                        state
+                            .popups
+                            .iter()
+                            .map(|popup| popup.webview.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                    for webview in open {
+                        close_popup(TEAMS_PAGE, &webview);
+                    }
+                    reply.send(());
+                })
+                .await;
+            }
+            outcome
         })
     }
 
@@ -1419,8 +1647,72 @@ async fn selftest_page(page: u32, store: &str) -> std::result::Result<Value, Str
         ));
     }
 
+    // A page's window.open: a web view of its own in the page's configuration, which loads;
+    // window.close() from the opener closes it. The test page is hidden, so is its popup.
+    let opened = control
+        .evaluate(
+            "(() => { const w = window.open('about:blank', 'teamsPopup', 'width=480,height=600'); \
+             if (!w) return 'blocked'; globalThis.teamsPopup = w; return 'opened'; })()",
+        )
+        .await
+        .map_err(|e| step("popup", e))?;
+    if opened != json!("opened") {
+        return Err(format!("popup: window.open answered {opened}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while popup_log(page).loaded == 0 {
+        if Instant::now() > deadline {
+            return Err(format!(
+                "popup: the new view did not load ({:?})",
+                popup_log(page)
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let written = control
+        .evaluate(
+            "(() => { const d = globalThis.teamsPopup.document; d.open(); \
+             d.write('<title>popup</title>'); d.close(); return d.title; })()",
+        )
+        .await
+        .map_err(|e| step("popup document", e))?;
+    if written != json!("popup") {
+        return Err(format!(
+            "popup: the opener could not reach its document ({written})"
+        ));
+    }
+    let visible = on_main(move |_, reply| reply.send(popup_shown(page)))
+        .await
+        .unwrap_or(true);
+    if visible {
+        return Err("popup: a hidden page's popup showed a window".into());
+    }
+    control
+        .evaluate("globalThis.teamsPopup.close()")
+        .await
+        .map_err(|e| step("popup close", e))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = popup_log(page);
+        let left = on_main(move |_, reply| {
+            reply.send(with_page(page, |state| state.popups.len()).unwrap_or(0))
+        })
+        .await
+        .unwrap_or(1);
+        if log.closed == 1 && left == 0 {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "popup: window.close() did not close it ({log:?}, {left} left)"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     Ok(json!({
         "engine": "webkit",
+        "popup": true,
         "user_agent": user_agent(),
         "evaluate": true,
         "await": true,

@@ -1,6 +1,6 @@
 [package]
 name = "teams"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Teams for agents, as a Clatch clapp:cli: rusty-teams' own crates behind one command line, no window."
 license = "MIT"

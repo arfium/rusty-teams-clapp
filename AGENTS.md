@@ -70,7 +70,8 @@ Every work turn starts with `git fetch upstream`.
   page; nothing here draws.
 - `teams mcp` speaks on stdin, so nothing it runs may read stdin (`send::forbid_stdin`).
 - `pkg/`, `target/` and `*.clapp` are derived and never committed.
-- The banner is chosen by Berkin from a contact sheet, through the master. None yet.
+- The banner (`assets/banner.png`, 3440x512, no icon in it) was chosen by Berkin through the
+  master; a new one comes the same way, never drawn here.
 
 ## The family's rules
 

@@ -20,7 +20,8 @@ teams chats list
 Nothing needs to be installed. The Teams page runs hidden in the system's own web engine —
 WebKit on macOS (a data store of its own in `~/Library/WebKit/teams/WebsiteDataStore/`, so
 Safari is never touched), WebView2 on Windows (a user data folder in the data folder) — and a
-window shows only for the Microsoft sign-in. `teams auth logout` removes either.
+window shows only for the Microsoft sign-in (and its popup, when the tenant's sign-in opens
+one). `teams auth logout` removes either.
 The Microsoft session stays in that engine's store; nothing here sees a password.
 
 A background `teams` process (the engine helper) holds the page for every command, so the

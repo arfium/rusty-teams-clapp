@@ -3,6 +3,18 @@
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Pre-1.0, so a minor bump may
 break: SemVer 0.x rules. One entry per published version; the rusty-teams inside each is named.
 
+## [0.1.2] - 2026-12-15
+
+### Added
+- The store banner.
+
+### Fixed
+- A Microsoft sign-in that opens a popup now gets one on macOS. The popup is a window of its
+  own in the page's session, so the page that opened it can still reach it, and it closes
+  when the page or the popup closes it. WebView2 on Windows already opens such popups itself.
+- The macOS engine reports the user agent of the Safari that ships with that macOS, read from
+  Safari itself, instead of a version guessed from the system version.
+
 ## [0.1.1] - 2026-12-15
 
 ### Fixed

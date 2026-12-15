@@ -76,8 +76,10 @@ $(sed 's/^/      /' "$W/out" "$W/err")"
     const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
     if (r.engine !== process.argv[2]) { console.error(`engine ${r.engine}, expected ${process.argv[2]}`); process.exit(1); }
     if (process.argv[2] === "webkit")
-      for (const k of ["evaluate","await","statements","exception","binding","script","cookies","store_removed"])
+      for (const k of ["evaluate","await","statements","exception","binding","script","cookies","popup","store_removed"])
         if (r[k] !== true) { console.error(`self test step ${k} did not pass`); process.exit(1); }
+    if (process.argv[2] === "webkit" && !/^Mozilla\/5\.0 \(Macintosh; Intel Mac OS X 10_15_7\) AppleWebKit\/605\.1\.15 \(KHTML, like Gecko\) Version\/\d+(\.\d+)* Safari\/605\.1\.15$/.test(r.user_agent))
+      { console.error(`not the Safari user agent: ${r.user_agent}`); process.exit(1); }
     if (process.argv[2] === "webkit" && !(r.remote?.evaluate && r.remote?.binding_event))
       { console.error("the remote tab (over the socket) did not pass"); process.exit(1); }
   ' "$W/out" "$want" || fail "engine self test report: $(cat "$W/out")"
@@ -85,7 +87,7 @@ $(sed 's/^/      /' "$W/out" "$W/err")"
   if [ "$want" = webkit ] && [ -z "$webkit_before" ] && [ -e "$webkit_dir" ]; then
     fail "the self test left $webkit_dir behind"
   fi
-  ok "$want: evaluate, bindings, injected scripts, cookies, its data store, a tab over the helper's socket"
+  ok "$want: evaluate, bindings, injected scripts, cookies, window.open popups, its data store, a tab over the helper's socket"
 else
   note "no system web engine on $(uname -s) — skipped"
 fi
