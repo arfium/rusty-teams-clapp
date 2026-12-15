@@ -441,10 +441,12 @@ async fn handle(
         }
         #[cfg(target_os = "macos")]
         "probe_end" => {
-            if let Some(probe) = state.probe.lock().await.take() {
-                probe.close().await.map_err(failure)?;
-            }
-            Ok(json!({}))
+            let Some(probe) = state.probe.lock().await.take() else {
+                return Ok(json!({}));
+            };
+            let store = probe.store();
+            probe.close().await.map_err(failure)?;
+            Ok(json!({"store": store}))
         }
         other => Err(failure(Failure::usage(format!(
             "unknown helper op {other}"

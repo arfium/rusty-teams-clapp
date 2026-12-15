@@ -115,6 +115,7 @@ async fn logout(home: &Home) -> Outcome {
     // The helper erases what its engine keeps outside these files (the WebKit data store),
     // then stops.
     let engine = home.engine();
+    let webkit_store = std::fs::read_to_string(home.webkit_store()).unwrap_or_default();
     let mut forgot = false;
     if engine.is_some() || home.webkit_store().exists() {
         let kind = engine.unwrap_or(Kind::System);
@@ -125,7 +126,7 @@ async fn logout(home: &Home) -> Outcome {
                     .await;
                 drop(client);
                 engine::client_wait_for_exit(home).await;
-                engine::remove_empty_webkit_folders();
+                engine::clear_webkit_stores(&[webkit_store.trim().to_owned()]).await;
                 forgot = answer.is_ok();
                 if let Err(error) = answer {
                     let failure = engine::wire_failure(&error);

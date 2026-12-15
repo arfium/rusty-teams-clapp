@@ -121,13 +121,12 @@ pub fn build_id() -> String {
     format!("{}-{stamp}", env!("CARGO_PKG_VERSION"))
 }
 
-/// WebKit keeps identified stores in `~/Library/WebKit/<program>/WebsiteDataStore/<id>`, and
-/// its network process writes those folders back until the helper has ended. Once the helper
-/// is gone and the store with it, the command removes them, when nothing else is in them.
-pub fn remove_empty_webkit_folders() {
+/// The folder WebKit keeps this program's identified stores in:
+/// `~/Library/WebKit/<program>/`, under the account's home from the user database (WebKit does
+/// not read `$HOME`).
+fn webkit_folder() -> Option<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     let home: Option<PathBuf> = None;
-    // WebKit takes the account's home from the user database, not from $HOME.
     #[cfg(target_os = "macos")]
     let home = unsafe {
         let entry = libc::getpwuid(libc::getuid());
@@ -139,18 +138,29 @@ pub fn remove_empty_webkit_folders() {
             )
         })
     };
-    let Some(home) = home else {
+    let program = std::env::current_exe().ok()?.file_name()?.to_owned();
+    Some(home?.join("Library/WebKit").join(program))
+}
+
+/// After the helper has ended: removes the folders of the stores in `stores`, then WebKit's
+/// folders when nothing else is in them. WebKit's network process can write a removed store's
+/// folder back while it shuts down after the helper (a store left behind once in verify), so
+/// this runs for a while after the helper is gone. Only these identifiers are touched.
+pub async fn clear_webkit_stores(stores: &[String]) {
+    let Some(base) = webkit_folder() else {
         return;
     };
-    let Some(program) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.file_name().map(|name| name.to_owned()))
-    else {
-        return;
-    };
-    let base = home.join("Library/WebKit").join(program);
-    let _ = std::fs::remove_dir(base.join("WebsiteDataStore"));
-    let _ = std::fs::remove_dir(&base);
+    let folder = base.join("WebsiteDataStore");
+    for _ in 0..12 {
+        for store in stores.iter().filter(|store| !store.is_empty()) {
+            for name in [store.to_lowercase(), store.to_uppercase()] {
+                let _ = std::fs::remove_dir_all(folder.join(name));
+            }
+        }
+        let _ = std::fs::remove_dir(&folder);
+        let _ = std::fs::remove_dir(&base);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 #[cfg(test)]

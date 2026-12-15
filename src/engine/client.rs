@@ -481,9 +481,9 @@ pub async fn remote_selftest(client: &Arc<Client>) -> std::result::Result<Value,
     }
     drop(control);
     drop(events);
-    client
+    let ended = client
         .request(json!({"op": "probe_end"}))
         .await
         .map_err(|error| wire::failure(&error))?;
-    Ok(json!({"evaluate": true, "binding_event": true}))
+    Ok(json!({"evaluate": true, "binding_event": true, "store": ended["store"]}))
 }

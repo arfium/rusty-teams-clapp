@@ -1455,6 +1455,10 @@ impl Probe {
         })
     }
 
+    pub fn store(&self) -> String {
+        self.store.clone()
+    }
+
     pub async fn close(self) -> std::result::Result<(), Failure> {
         let page = self.page;
         on_main(move |_, reply: Responder<()>| {
@@ -1473,6 +1477,7 @@ impl Probe {
 pub async fn selftest() -> std::result::Result<Value, Failure> {
     let page = SELFTEST_PAGES.fetch_add(1, Ordering::Relaxed);
     let store = new_store_id();
+    let store_id = store.clone();
     let outcome = selftest_page(page, &store).await;
     on_main(move |_, reply: Responder<()>| {
         close_page(page);
@@ -1485,6 +1490,7 @@ pub async fn selftest() -> std::result::Result<Value, Failure> {
     removed
         .map_err(|error| Failure::failed(format!("engine self test: store removal: {error}")))?;
     report["store_removed"] = json!(true);
+    report["store"] = json!(store_id);
     Ok(report)
 }
 

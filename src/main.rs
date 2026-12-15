@@ -89,7 +89,13 @@ fn selftest(home: &Home, helper_only: bool) -> Outcome {
         let _ = client.request(serde_json::json!({"op": "stop"})).await;
         drop(client);
         engine::client_wait_for_exit(home).await;
-        engine::remove_empty_webkit_folders();
+        if let Ok(report) = &report {
+            let stores: Vec<String> = [&report["store"], &report["remote"]["store"]]
+                .into_iter()
+                .filter_map(|store| store.as_str().map(str::to_owned))
+                .collect();
+            engine::clear_webkit_stores(&stores).await;
+        }
         report
     });
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
